@@ -694,7 +694,7 @@
     if (p.kind === 'pullback') return p.stage === 'entry' ? 'אפשר להיכנס' : (p.stage === 'approach' ? 'ממתין לחזרה לתמיכה' : 'ממתין לנר היפוך + מחזור');
     if (p.stage === 'approach') return bd ? 'מתקרב לתמיכה — טרם נשברה' : 'מתקרב להתנגדות — טרם נפרצה';
     if (p.stage === 'holding') return 'נר ' + Math.min(p.closes, p.needed) + ' מתוך ' + p.needed;
-    if (p.stage === 'await_retest') return 'ממתין לריטסט';
+    if (p.stage === 'await_retest') return p.pumpWait ? 'ממתין לעצירה במחיר' : 'ממתין לריטסט';
     if (p.stage === 'entry') return 'אפשר להיכנס';
     return '';
   }
@@ -736,7 +736,13 @@
     var lvl = fmt(p.level, s.curr);
     var word = bd ? 'התמיכה' : 'ההתנגדות';
     var msg, cls = 'wait';
-    if (p.kind === 'pullback' && p.stage === 'approach') {
+    if (p.pumpWait) {
+      var pw = p.pumpWait, kindHe = { red: 'נר שבועי אדום', doji: 'נר שבועי דוג׳י', sma30: 'דחייה מ-SMA30' };
+      msg = '🚫 אל תיכנס — המחיר עלה ' + pw.rallyPct + '% ב-' + pw.weeks + ' שבועות בנרות חזקים ובמחזורים מתרחבים, וסביר שימשיך דרך הרמה ' + lvl + '. ' +
+        (pw.stall
+          ? 'זוהתה עצירה (' + kindHe[pw.stall.kind] + ' · ' + pw.stall.time + ') — ממתינים לשבוע אישור נוסף בלי שיא חדש מעל ' + fmt(pw.peakHigh, s.curr) + '. רק אז אישור כניסה.'
+          : 'ממתינים לעצירה: נר שבועי דוג׳י / אדום, או דחייה מ-SMA30 (אפשר בשילוב פיבונאצי). רק שבוע אחרי העצירה יינתן אישור כניסה.');
+    } else if (p.kind === 'pullback' && p.stage === 'approach') {
       msg = '⏳ אל תיכנס עדיין — המחיר עוד לא חזר לתמיכה ' + lvl + ' (' + p.touches + ' נגיעות). כניסה רק בחזרה אליה עם נר היפוך ומחזור מעל הממוצע.';
     } else if (p.kind === 'pullback' && p.stage !== 'entry') {
       msg = '⏳ אל תיכנס עדיין — המחיר חזר לתמיכה ' + lvl + ' (' + p.touches + ' נגיעות)' +

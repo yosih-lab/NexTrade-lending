@@ -41,6 +41,12 @@
     retestStopAtr: 0.75,    // retest setups: the flipped level is strong, so the stop sits only 0.75 ATR beyond it
     minStopPct: 0.06,       // the stop is never closer than 6% of the entry price (weekly chart needs room for a normal wick)
     shortStopBufPct: 0.025, // short stop = 2.5% above the highest high of the last two weekly candles (when tighter than the ATR stop)
+    pumpMinPct: 0.10,       // PUMP: a rally of >= 10% (lowest low -> peak high) inside pumpLookback weeks...
+    pumpLookback: 10,       // ...measured over the last 10 weeks
+    pumpPeakAge: 6,         // ...whose peak is at most 6 weeks old (an older pump is already digested)
+    pumpVolRatio: 1.1,      // ...with volume of the 3 weeks BEFORE the peak candle >= 1.1x the 3 weeks before those
+    pumpStopBufPct: 0.06,   // short stop after a pump = 6% above the highest high of the last two weekly candles
+    stallBodyRatio: 0.3,    // a "stall" candle: red, or a body <= 30% of its range (doji / spinning top)
     aggrStopBufPct: 0.02,   // AGGRESSIVE option: stop 2% beyond the last weekly candle (low for longs / high for shorts)
     structStopMaxPct: 0.07, // a structure stop (below the previous resistance) is used only if it is within 7% of the entry (else the 6% minimum)
     aggrMaxRiskRatio: 0.8,  // ...offered only when its risk is <= 80% of the main stop's risk
@@ -368,6 +374,58 @@
     return best;
   }
 
+  // PUMP: a fast rally (>= pumpMinPct inside pumpLookback weeks, peak <= pumpPeakAge weeks old) on strong candles with
+  // volume expanding in the 3 weeks BEFORE the peak candle. Shorting into such a rally is wrong until price STALLS:
+  // a weekly doji / red candle, or a rejection at SMA30. Only a full week after the stall (and no new high) confirms.
+  function pumpInfo(bars) {
+    var n = bars.length, none = { pumped: false };
+    if (n < CFG.pumpLookback + 8) return none;
+    var p = n - CFG.pumpLookback, i;
+    for (i = p; i < n; i++) if (bars[i].high >= bars[p].high) p = i;
+    if (n - 1 - p > CFG.pumpPeakAge) return none;
+    var low = Infinity, lowIdx = p;
+    for (i = Math.max(0, p - CFG.pumpLookback); i <= p; i++) { if (bars[i].low < low) { low = bars[i].low; lowIdx = i; } }
+    var rally = bars[p].high / low - 1;
+    if (!(rally >= CFG.pumpMinPct) || p < 6) return none;
+    var v1 = 0, v0 = 0, bulls = 0;
+    for (i = p - 3; i < p; i++) { v1 += bars[i].volume || 0; if (bars[i].close >= bars[i].open) bulls++; }
+    for (i = p - 6; i < p - 3; i++) v0 += bars[i].volume || 0;
+    var volRatio = v0 > 0 ? v1 / v0 : 0;
+    if (volRatio < CFG.pumpVolRatio || bulls < 2) return none;
+    var stall = -1, kind = null;
+    for (i = p; i < n; i++) {
+      var b = bars[i], rng = b.high - b.low || 1e-9, s30 = sma(bars, CFG.smaPeriod, i);
+      if (b.close < b.open) { stall = i; kind = 'red'; }
+      else if (Math.abs(b.close - b.open) / rng <= CFG.stallBodyRatio) { stall = i; kind = 'doji'; }
+      else if (s30 != null && b.high >= s30 * 0.985 && b.close < s30) { stall = i; kind = 'sma30'; }
+      if (stall >= 0) break;
+    }
+    return {
+      pumped: true, rallyPct: rally, rallyLow: low, peakIdx: p, peakHigh: bars[p].high, peakTime: bars[p].time,
+      weeks: p - lowIdx,
+      volRatio: volRatio, stallIdx: stall, stallKind: kind, stallTime: stall >= 0 ? bars[stall].time : null,
+      confirmed: stall >= 0 && stall <= n - 2
+    };
+  }
+
+  // The flipped support a trader draws when price rallies up into it from below: the densest cluster (>= 4 weekly
+  // lows within +-1%) of weekly lows in the last 52 weeks, lying above price and not above `maxPrice`. The level is
+  // the mean of the cluster (CAR: lows 135.13 / 135.50 / 135.69 / 136.76 / 137.01 -> 136.02).
+  function lowCluster(bars, price, maxPrice) {
+    var n = bars.length, from = Math.max(0, n - 1 - CFG.touchLookback), lows = [], best = null;
+    for (var i = from; i < n - 1; i++) lows.push(bars[i].low);
+    lows.forEach(function (c) {
+      var mem = lows.filter(function (x) { return x >= c * 0.99 && x <= c * 1.01; });
+      if (mem.length < 4) return;
+      var mean = mem.reduce(function (s, x) { return s + x; }, 0) / mem.length;
+      if (mean <= price || mean > maxPrice) return;
+      if (!best || mem.length > best.touches || (mem.length === best.touches && mean < best.price)) {
+        best = { price: mean, touches: mem.length, raw: mem.length, lastIdx: n - 2, lo: Math.min.apply(null, mem), hi: Math.max.apply(null, mem) };
+      }
+    });
+    return best;
+  }
+
   // Touches of a support zone as a trader counts them: how many separate times in the last 52 weeks price came
   // back DOWN to the zone and reacted from it. A weekly low inside [zone low - 0.3 ATR, zone top + 0.5%] is a touch;
   // the next touch only counts after price has bounced at least 0.4 ATR above the zone (several weeks sitting on
@@ -513,9 +571,30 @@
   // the matching kind (a SUPPORT target needs 2+ swing lows where price really bounced; a RESISTANCE target needs 2+
   // swing highs) — an old resistance that price merely fell through is not a support. If no strong level qualifies,
   // the target falls back to the plain 1:2 point. The R:R is recomputed from the real target.
-  function buildTrade(dir, entry, stopRef, atrVal, levels, goal, structStop) {
+  // Neighbouring weak levels (each <= 3% from the next, whole zone <= 6% wide) are ONE support/resistance zone to a trader:
+  // CAR 97.61 + 99.60 + 102.20 -> a zone at ~99.8 with 4 touches. Touches / swing counts are summed, the price is the
+  // touch-weighted mean. Used for the target only.
+  function mergeLevelZones(levels) {
+    var s = (levels || []).slice().sort(function (a, b) { return a.price - b.price; }), out = [], g = [];
+    function flush() {
+      if (!g.length) return;
+      if (g.length === 1) { out.push(g[0]); g = []; return; }
+      var w = 0, sp = 0, t = 0, lo = 0, hi = 0, ln = 0, hn = 0;
+      g.forEach(function (l) { var k = Math.max(1, l.touches); w += k; sp += l.price * k; t += l.touches; ln += l.loN || 0; hn += l.hiN || 0; });
+      out.push({ price: sp / w, touches: t, loN: ln, hiN: hn, lo: g[0].lo != null ? g[0].lo : g[0].price, hi: g[g.length - 1].hi != null ? g[g.length - 1].hi : g[g.length - 1].price });
+      g = [];
+    }
+    s.forEach(function (l) {
+      if (g.length && (l.price / g[g.length - 1].price - 1 > 0.03 || l.price / g[0].price - 1 > 0.06)) flush();
+      g.push(l);
+    });
+    flush();
+    return out;
+  }
+
+  function buildTrade(dir, entry, stopRef, atrVal, levels, goal, structStop, forceStruct) {
     var stop, target, risk, min, tgtLvl = null;
-    var strong = (levels || []).filter(function (l) {
+    var strong = mergeLevelZones(levels).filter(function (l) {
       return l.touches >= CFG.touchSignificant && (dir === 'long' ? (l.hiN == null || l.hiN >= 2) : (l.loN == null || l.loN >= 2));
     });
     if (dir === 'long') {
@@ -540,7 +619,8 @@
       stop = stopRef + atrVal;
       // Shorts: a structure stop (2.5% above the recent weekly highs, never closer than the 6% minimum) replaces the
       // ATR stop whenever it is tighter. The target is still >= 1:2 of the resulting risk.
-      if (structStop != null) stop = Math.min(stop, Math.max(structStop, entry * (1 + CFG.minStopPct)));
+      // After a pump the structure stop (6% above the last weekly highs) is used even when it is wider than the ATR stop.
+      if (structStop != null) stop = forceStruct ? Math.max(structStop, entry * (1 + CFG.minStopPct)) : Math.min(stop, Math.max(structStop, entry * (1 + CFG.minStopPct)));
       if (stop - entry < entry * CFG.minStopPct) stop = entry * (1 + CFG.minStopPct);
       risk = stop - entry;
       min = entry - CFG.rrTarget * risk;
@@ -628,8 +708,9 @@
     var aboveSMA = price >= sma30;
     var peak52 = 0;
     for (var pk = Math.max(0, n - 52); pk < n; pk++) { if (bars[pk].high > peak52) peak52 = bars[pk].high; }
-    // short stop by structure: 2.5% above the highest high of the last two weekly candles
-    var shortStructStop = Math.max(bars[n - 1].high, n > 1 ? bars[n - 2].high : 0) * (1 + CFG.shortStopBufPct);
+    // short stop by structure: 2.5% above the highest high of the last two weekly candles (6% after a pump)
+    var pump = pumpInfo(bars);
+    var shortStructStop = Math.max(bars[n - 1].high, n > 1 ? bars[n - 2].high : 0) * (1 + (pump.pumped ? CFG.pumpStopBufPct : CFG.shortStopBufPct));
     // the previous resistance/support level under a breakout entry (>=2 touches, not the entry zone itself)
     function prevLevelBelow(e) {
       var best = null;
@@ -895,6 +976,9 @@
       // (A) Breakdown + 5-candle hold + retest of a flipped support from below.
       var supLvl = refineFlipLevel(nearestLevelAbove(levels, price), bars, 'low');
       if (supLvl && supLvl.price < price) supLvl = nearestLevelAbove(levels, price);
+      // price rallying up into a flipped support: use the densest cluster of weekly lows above it when it is nearer
+      var cluLvl = lowCluster(bars, price, supLvl ? supLvl.price : price * 1.15);
+      if (cluLvl && (!supLvl || cluLvl.price < supLvl.price)) supLvl = cluLvl;
       if (supLvl) {
         var bd = breakoutRetest(bars, supLvl.price, 'below');
         if (bd.held && bd.retesting) {
@@ -909,6 +993,7 @@
           res.level = supLvl.price; res.levelTouches = supLvl.touches;
           res.reasons.push('שבירה אושרה (' + bd.heldCount + ' נרות) — להמתין לריטסט מלמטה של ' + fmt(supLvl.price));
           res.plan = makePlan('breakdown', 'short', supLvl.price, supLvl.touches, bd.heldCount, 'await_retest');
+          if (pump.pumped && !pump.confirmed) { res.plan.pumpWait = pumpPayload(); res.disq.push('pump_wait'); res.reasons.push(pumpText()); }
           return finalizeWatch(res, supLvl.price, price);
         }
       }
@@ -1035,7 +1120,7 @@
         stopDist = atrVal * CFG.retestStopAtr;
         goal = peak52 * (1 - CFG.peakTargetHaircut);
       }
-      var t = buildTrade(dir, entryPx, entryPx, stopDist, levels, goal, dir === 'short' ? shortStructStop : (kind === 'breakout' && dir === 'long' ? prevLevelBelow(entryPx) : null));
+      var t = buildTrade(dir, entryPx, entryPx, stopDist, levels, goal, dir === 'short' ? shortStructStop : (kind === 'breakout' && dir === 'long' ? prevLevelBelow(entryPx) : null), dir === 'short' && pump.pumped);
       var p = {
         kind: kind, dir: dir, level: level, touches: touches,
         closes: closes, needed: CFG.holdCandles, stage: stage,
@@ -1053,7 +1138,29 @@
       }
       return p;
     }
+    // PUMP gate text: why a short into a fast rally is on hold (or released).
+    function pumpText() {
+      var pct = Math.round(pump.rallyPct * 100) + '%';
+      var head = 'המחיר עלה ' + pct + ' ב-' + pump.weeks + ' שבועות בנרות חזקים ובמחזורים מתרחבים (x' + pump.volRatio.toFixed(1) + ') — ';
+      if (pump.stallIdx < 0) return head + 'לא נכנסים עד לעצירה במחיר: נר שבועי דוג׳י / אדום, או דחייה מ-SMA30 (אפשר בשילוב פיבונאצי). רק שבוע אחרי העצירה יינתן אישור כניסה';
+      return head + 'זוהתה עצירה (' + ({ red: 'נר אדום', doji: 'נר דוג׳י', sma30: 'דחייה מ-SMA30' })[pump.stallKind] + ' ' + pump.stallTime + ') — להמתין לשבוע אישור נוסף בלי שיא חדש מעל ' + fmt(pump.peakHigh) + '. רק אז אישור כניסה';
+    }
+    function pumpPayload() {
+      return { rallyPct: Math.round(pump.rallyPct * 1000) / 10, weeks: pump.weeks, volRatio: Math.round(pump.volRatio * 100) / 100, peakHigh: pump.peakHigh, stall: pump.stallIdx >= 0 ? { kind: pump.stallKind, time: pump.stallTime } : null, confirmed: pump.confirmed };
+    }
     function finalizeEntry(r, dir, entry, stopRef, a, px) {
+      // PUMP gate: no short entry into a fast, high-volume rally until it stalls and one confirming week has passed.
+      if (dir === 'short' && pump.pumped && !pump.confirmed && px < sma30) {
+        r.status = 'watch';
+        r.entry = r.stop = r.target = null; r.aggr = null;
+        if (r.disq.indexOf('pump_wait') === -1) r.disq.push('pump_wait');
+        r.reasons.push(pumpText());
+        if (r.plan) { r.plan.stage = 'await_retest'; r.plan.pumpWait = pumpPayload(); }
+        var alP = alertFor(entry, px);
+        r.alertLevel = alP.level; r.alertSide = alP.side;
+        return r;
+      }
+      if (dir === 'short' && pump.pumped && pump.confirmed) r.reasons.push('אחרי עלייה של ' + Math.round(pump.rallyPct * 100) + '% — זוהתה עצירה (' + pump.stallTime + ') ועבר שבוע אישור: כניסה לשורט מאושרת');
       // Hard rule: never a SHORT entry while price is at/above SMA30.
       if (dir === 'short' && px >= sma30) {
         r.status = 'reject'; r.direction = null; r.setup = null;
@@ -1072,7 +1179,7 @@
       }
       var ranAway = Math.abs(px - entry) / entry > CFG.ranAwayPct;
       var goal = (dir === 'long' && r.setup === 'pullback') ? peak52 * (1 - CFG.peakTargetHaircut) : null;
-      var t = buildTrade(dir, entry, stopRef, a, levels, goal, dir === 'short' ? shortStructStop : (r.setup === 'breakout_retest' ? prevLevelBelow(entry) : null));
+      var t = buildTrade(dir, entry, stopRef, a, levels, goal, dir === 'short' ? shortStructStop : (r.setup === 'breakout_retest' ? prevLevelBelow(entry) : null), dir === 'short' && pump.pumped);
       r.entry = t.entry; r.stop = t.stop; r.target = t.target; r.rr = t.rr;
       if (t.targetTouches != null) r.reasons.push('יעד: רמת ' + (dir === 'long' ? 'התנגדות' : 'תמיכה') + ' חזקה ב-' + fmt(t.target) + ' (' + t.targetTouches + ' נגיעות)');
       // AGGRESSIVE OPTION: stop 2% beyond the last weekly candle when that is clearly tighter than the main stop.
