@@ -47,6 +47,8 @@
     pumpVolRatio: 1.1,      // ...with volume of the 3 weeks BEFORE the peak candle >= 1.1x the 3 weeks before those
     pumpStopBufPct: 0.06,   // short stop after a pump = 6% above the highest high of the last two weekly candles
     stallBodyRatio: 0.3,    // a "stall" candle: red, or a body <= 30% of its range (doji / spinning top)
+    lowTouchDepth: 0.06,    // a weekly low up to 6% UNDER the support/SMA30 (or 0.5% over it) in the last 2 candles = a touch
+    bounceMaxAbove: 0.07,   // a green bounce candle that closes up to 7% above the support/SMA30 is still an entry (not "ran away")
     aggrStopBufPct: 0.02,   // AGGRESSIVE option: stop 2% beyond the last weekly candle (low for longs / high for shorts)
     structStopMaxPct: 0.07, // a structure stop (below the previous resistance) is used only if it is within 7% of the entry (else the 6% minimum)
     aggrMaxRiskRatio: 0.8,  // ...offered only when its risk is <= 80% of the main stop's risk
@@ -378,7 +380,8 @@
   // volume expanding in the 3 weeks BEFORE the peak candle. Shorting into such a rally is wrong until price STALLS:
   // a weekly doji / red candle, or a rejection at SMA30. Only a full week after the stall (and no new high) confirms.
   // down = true is the mirror image for LONGS: a fast drop (>= pumpMinPct) on bearish candles with expanding volume;
-  // a long toward support waits for a weekly doji / green candle (the stall) and one confirming week after it.
+  // a long toward support waits for a weekly doji / green candle. For longs that candle IS the confirmation (the entry
+  // is taken on it); for shorts a full extra week after the stall is required.
   function pumpInfo(bars, down) {
     var n = bars.length, none = { pumped: false };
     if (n < CFG.pumpLookback + 8) return none;
@@ -414,8 +417,17 @@
       pumped: true, rallyPct: rally, rallyLow: origin, peakIdx: p, peakHigh: down ? bars[p].low : bars[p].high, peakTime: bars[p].time,
       weeks: p - lowIdx,
       volRatio: volRatio, stallIdx: stall, stallKind: kind, stallTime: stall >= 0 ? bars[stall].time : null,
-      confirmed: stall >= 0 && stall <= n - 2
+      confirmed: down ? stall >= 0 : (stall >= 0 && stall <= n - 2)
     };
+  }
+
+  // Volume of the weekly bar. A bar that is still forming (the week started < 5 days ago) only has part of its volume:
+  // project it to a full week by the share of trading days elapsed (Mon = 1/5 ... Fri = 5/5).
+  function weekVolume(bar) {
+    var v = bar.volume || 0, t = typeof bar.time === 'string' ? Date.parse(bar.time.slice(0, 10) + 'T00:00:00Z') : bar.time * 1000;
+    var days = (Date.now() - t) / 86400000;
+    if (!(days >= 0 && days < 4.5)) return { v: v, partial: false };
+    return { v: v * 5 / Math.min(5, Math.floor(days) + 1), partial: true };
   }
 
   // The flipped support a trader draws when price rallies up into it from below: the densest cluster (>= 4 weekly
@@ -851,8 +863,22 @@
       // (B) Pullback to a support confluence (SMA30 + historical support). If the pullback already reached and
       // bounced from a STRONGER zone below the nearest level, that zone is the support (see testedStrongerSupport).
       var sup = counted(testedStrongerSupport(levels, supNear || nearestLevelBelow(levels, price), bars, atrVal), bars, atrVal);
-      var nearSMA = Math.abs(price - sma30) / sma30 <= CFG.nearLevel;
+      var nearSMAp = Math.abs(price - sma30) / sma30 <= CFG.nearLevel;
       var nearSup = sup && Math.abs(price - sup.price) / sup.price <= CFG.nearLevel;
+      // A weekly LOW that touched the support / SMA30 in the last two candles is a touch whatever the close is; a green
+      // candle (even a small one) after it is the confirmation. The entry is then the open of that candle.
+      var lastBar = bars[n - 1], greenNow = lastBar.close > lastBar.open;
+      var lowTouch = function (lvl) {
+        if (!(lvl > 0)) return false;
+        for (var k = n - 1; k >= Math.max(0, n - 2); k--) { if (bars[k].low <= lvl * 1.005 && bars[k].low >= lvl * (1 - CFG.lowTouchDepth)) return true; }
+        return false;
+      };
+      var bounceOk = greenNow && price <= sma30 * (1 + CFG.bounceMaxAbove);
+      var smaBounce = !nearSMAp && bounceOk && lowTouch(sma30);
+      var supBounce = !nearSup && bounceOk && sup && lowTouch(sup.price) && price <= sup.price * (1 + CFG.bounceMaxAbove);
+      var nearSMA = nearSMAp || smaBounce;
+      if (supBounce) nearSup = true;
+      var bounce = smaBounce || supBounce;
       var confluence = (nearSMA ? 1 : 0) + (nearSup ? 1 : 0);
       if (confluence >= 1) {
         // Volume must contract on a healthy pullback; expanding = reject.
@@ -866,17 +892,19 @@
         var stopRef = nearSup ? sup.price : sma30;
         res.level = nearSup ? sup.price : sma30;
         res.levelTouches = nearSup ? sup.touches : 0;
-        var rev = bullishReversal(bars);
+        var rev = bullishReversal(bars) || (bounce && greenNow);
         var confText = (nearSMA ? 'SMA30' : '') + (nearSMA && nearSup ? ' + ' : '') + (nearSup ? 'תמיכה ' + fmt(sup.price) + ' (' + sup.touches + ' נגיעות)' : '');
         res.reasons.push('חזרה לתמיכה במגמת עלייה: ' + confText + (vol.contracting ? ' | התכנסות עם מחזורי מסחר מתכווצים' : ''));
-        if (rev) res.reasons.push('נר היפוך שורי בתמיכה');
+        if (bounce) res.reasons.push('שפל הנר השבועי נגע ב-' + (smaBounce ? 'SMA30 ' + fmt(sma30) : 'תמיכה ' + fmt(sup.price)) + ' והנר הירוק אישר — כניסה על פתיחת נר האישור');
+        else if (rev) res.reasons.push('נר היפוך שורי בתמיכה');
         res.direction = 'long'; res.setup = 'pullback';
         // Entry needs a reversal candle AND trading volume above the Vol MA (aggressive entry).
-        var volNow = bars[n - 1].volume || 0;
-        var volOk = vMA > 0 ? volNow >= vMA * CFG.volEntryRatio : true;
-        res.volVsMA = vMA > 0 ? +(volNow / vMA).toFixed(2) : null;
+        // A weekly candle that is still forming only has part of its volume: compare the projected full-week volume.
+        var volNow = weekVolume(bars[n - 1]);
+        var volOk = vMA > 0 ? volNow.v >= vMA * (volNow.partial ? CFG.volEntryRatio * 0.8 : CFG.volEntryRatio) : true;
+        res.volVsMA = vMA > 0 ? +(volNow.v / vMA).toFixed(2) : null;
         if (rev && !volOk) {
-          res.reasons.push('חסר מחזור מסחר גבוה מהממוצע (' + Math.round(volNow / vMA * 100) + '% מ-Vol MA) — כניסה רק עם מחזור מעל הממוצע');
+          res.reasons.push('חסר מחזור מסחר גבוה מהממוצע (' + Math.round(volNow.v / vMA * 100) + '% מ-Vol MA' + (volNow.partial ? ', הערכה לשבוע מלא' : '') + ') — כניסה רק עם מחזור מעל הממוצע');
           res.disq.push('low_entry_volume');
         }
         if (!(rev && volOk) && nearSup && sup.touches >= CFG.touchSignificant) {
@@ -885,9 +913,12 @@
           res.reasons.push('כניסה רק כשהמחיר עולה מהתמיכה עם נר היפוך ומחזור מסחר מעל הממוצע');
         }
         if (rev && volOk) {
-          if (vMA > 0) res.reasons.push('מחזור מסחר מעל הממוצע (' + Math.round(volNow / vMA * 100) + '% מ-Vol MA)');
+          if (vMA > 0) res.reasons.push('מחזור מסחר מעל הממוצע (' + Math.round(volNow.v / vMA * 100) + '% מ-Vol MA' + (volNow.partial ? ', הערכה לשבוע מלא' : '') + ')');
           if (nearSup) res.plan = makePlan('pullback', 'long', sup.price, sup.touches, 0, 'entry', { volContracting: !!vol.contracting, volRatio: +vol.ratio.toFixed(2), zoneLo: sup.lo, zoneHi: sup.hi });
-          var r2 = finalizeEntry(res, 'long', price, stopRef, atrVal * CFG.retestStopAtr, price);
+          var bounceLvl = smaBounce ? sma30 : (supBounce ? sup.price : 0);
+          var entryPx = bounce ? Math.max(Math.min(price, lastBar.open), bounceLvl) : price;
+          var r2 = finalizeEntry(res, 'long', entryPx, stopRef, atrVal * CFG.retestStopAtr, price);
+          if (bounce && r2.entry != null && r2.status === 'watch' && Math.abs(price - entryPx) / entryPx <= CFG.ranAwayPct) r2.status = 'entry';
           if (r2.entry != null && aheadPlan(r2, r2.entry, r2.stop)) return r2;
           // Strong ceiling (>=3 touches) above price and inside the 1:2 target path?
           var ceil = null;
@@ -1190,7 +1221,7 @@
         r.alertLevel = alD.level; r.alertSide = alD.side;
         return r;
       }
-      if (dir === 'long' && r.setup === 'pullback' && dump.pumped && dump.confirmed) r.reasons.push('אחרי ירידה של ' + Math.round(dump.rallyPct * 100) + '% — זוהתה עצירה (' + dump.stallTime + ') ועבר שבוע אישור: כניסה ללונג מאושרת');
+      if (dir === 'long' && r.setup === 'pullback' && dump.pumped && dump.confirmed) r.reasons.push('אחרי ירידה של ' + Math.round(dump.rallyPct * 100) + '% — נר העצירה (' + dump.stallTime + ') אישר את הכניסה ללונג');
       // PUMP gate: no short entry into a fast, high-volume rally until it stalls and one confirming week has passed.
       if (dir === 'short' && pump.pumped && !pump.confirmed && px < sma30) {
         r.status = 'watch';
