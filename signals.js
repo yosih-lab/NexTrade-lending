@@ -579,6 +579,11 @@
       // A TRACKED (already published) entry is exempt: it must stay visible to deliver its exit message.
       if (!a.tracked && a.sma30 != null && a.price != null && ((isSell && !isBuy && a.price >= a.sma30) || (isBuy && !isSell && a.price < a.sma30))) return;
       if (/=[FX]$|-USD$/i.test(a.sym || '')) return;   // only stocks + the two indices
+      // No shorts in Tel Aviv (stocks and the TA-35 index); a forming breakout/breakdown plan is shown only from the
+      // 5th weekly candle on (4 completed closes) — pullback plans have no candle count.
+      if (!a.tracked && isSell && !isBuy && /\.TA$/i.test(a.sym || '')) return;
+      if (!a.tracked && a.planOnly && a.plan && a.plan.kind !== 'pullback' &&
+          !(a.plan.stage === 'await_retest' || a.plan.stage === 'entry' || (a.plan.stage === 'holding' && (a.plan.closes || 0) >= (a.plan.needed || 5) - 1))) return;
       // Liquidity floor (also applied by the server): US stocks need >= $10M average daily turnover, TASE >= 1M.
       // Drops stale cached signals of thin stocks at once, before the server has re-scanned.
       if (!(a.sym && (a.sym.charAt(0) === '^' || a.sym === 'TA35.TA')) && a.avgTurnover != null &&
@@ -693,7 +698,7 @@
     var bd = p.kind === 'breakdown';
     if (p.kind === 'pullback') return p.stage === 'entry' ? 'אפשר להיכנס' : (p.stage === 'approach' ? 'ממתין לחזרה לתמיכה' : 'ממתין לנר היפוך + מחזור');
     if (p.stage === 'approach') return bd ? 'מתקרב לתמיכה — טרם נשברה' : 'מתקרב להתנגדות — טרם נפרצה';
-    if (p.stage === 'holding') return 'נר ' + Math.min(p.closes, p.needed) + ' מתוך ' + p.needed;
+    if (p.stage === 'holding') return p.closes >= p.needed - 1 ? 'נר ' + p.needed + ' מתוך ' + p.needed + ' מתהווה' : 'נר ' + Math.min(p.closes, p.needed) + ' מתוך ' + p.needed;
     if (p.stage === 'await_retest') return p.pumpWait ? 'ממתין לעצירה במחיר' : 'ממתין לריטסט';
     if (p.stage === 'entry') return 'אפשר להיכנס';
     return '';
@@ -737,7 +742,13 @@
     var word = bd ? 'התמיכה' : 'ההתנגדות';
     var msg, cls = 'wait';
     if (p.pumpWait) {
-      var pw = p.pumpWait, kindHe = { red: 'נר שבועי אדום', doji: 'נר שבועי דוג׳י', sma30: 'דחייה מ-SMA30' };
+      var pw = p.pumpWait, kindHe = { red: 'נר שבועי אדום', doji: 'נר שבועי דוג׳י', sma30: 'דחייה מ-SMA30', green: 'נר שבועי ירוק' };
+      if (pw.down) {
+        msg = '🚫 אל תיכנס ללונג — המחיר ירד ' + pw.rallyPct + '% ב-' + pw.weeks + ' שבועות בנרות חזקים ובמחזורים מתרחבים, וסביר שימשיך דרך התמיכה ' + lvl + '. ' +
+          (pw.stall
+            ? 'זוהתה עצירה (' + kindHe[pw.stall.kind] + ' · ' + pw.stall.time + ') — ממתינים לשבוע אישור נוסף בלי שפל חדש מתחת ' + fmt(pw.peakHigh, s.curr) + '. רק אז אישור כניסה.'
+            : 'ממתינים לעצירה: נר שבועי דוג׳י / ירוק. רק שבוע אחרי העצירה יינתן אישור כניסה.');
+      } else
       msg = '🚫 אל תיכנס — המחיר עלה ' + pw.rallyPct + '% ב-' + pw.weeks + ' שבועות בנרות חזקים ובמחזורים מתרחבים, וסביר שימשיך דרך הרמה ' + lvl + '. ' +
         (pw.stall
           ? 'זוהתה עצירה (' + kindHe[pw.stall.kind] + ' · ' + pw.stall.time + ') — ממתינים לשבוע אישור נוסף בלי שיא חדש מעל ' + fmt(pw.peakHigh, s.curr) + '. רק אז אישור כניסה.'
@@ -751,7 +762,7 @@
       msg = '⏳ אל תיכנס עדיין — ' + word + ' ' + lvl + ' (' + p.touches + ' נגיעות) עוד לא ' + (bd ? 'נשברה' : 'נפרצה') +
         '. כניסה רק אחרי ' + (bd ? 'שבירה + 5 נרות שבועיים מתחתיה + ריטסט מלמטה' : 'פריצה + 5 נרות שבועיים מעליה + ריטסט מלמעלה') + '.';
     } else if (p.stage === 'holding') {
-      msg = '⏳ אל תיכנס עדיין — נר ' + Math.min(p.closes, p.needed) + ' מתוך ' + p.needed + ' ' + (bd ? 'מתחת ל-' : 'מעל ') + lvl + '. ממתינים להשלמת 5 הנרות ולריטסט.';
+      msg = '⏳ אל תיכנס עדיין — ' + (p.closes >= p.needed - 1 ? 'נר ' + p.needed + ' מתוך ' + p.needed + ' מתהווה ' : 'נר ' + Math.min(p.closes, p.needed) + ' מתוך ' + p.needed + ' ') + (bd ? 'מתחת ל-' : 'מעל ') + lvl + '. ממתינים להשלמת 5 הנרות ולריטסט.';
     } else if (p.stage === 'await_retest') {
       msg = '⏳ 5 הנרות הושלמו — ממתינים לריטסט ' + (bd ? 'מלמטה' : 'מלמעלה') + ' ל-' + lvl + '. אל תיכנס לפני הריטסט.';
     } else if (s.scanStatus !== 'entry') {

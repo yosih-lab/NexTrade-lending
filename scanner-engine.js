@@ -377,31 +377,41 @@
   // PUMP: a fast rally (>= pumpMinPct inside pumpLookback weeks, peak <= pumpPeakAge weeks old) on strong candles with
   // volume expanding in the 3 weeks BEFORE the peak candle. Shorting into such a rally is wrong until price STALLS:
   // a weekly doji / red candle, or a rejection at SMA30. Only a full week after the stall (and no new high) confirms.
-  function pumpInfo(bars) {
+  // down = true is the mirror image for LONGS: a fast drop (>= pumpMinPct) on bearish candles with expanding volume;
+  // a long toward support waits for a weekly doji / green candle (the stall) and one confirming week after it.
+  function pumpInfo(bars, down) {
     var n = bars.length, none = { pumped: false };
     if (n < CFG.pumpLookback + 8) return none;
+    var hi = function (i) { return down ? bars[i].low : bars[i].high; };
+    var lo = function (i) { return down ? bars[i].high : bars[i].low; };
+    var better = function (a, b) { return down ? a <= b : a >= b; };
     var p = n - CFG.pumpLookback, i;
-    for (i = p; i < n; i++) if (bars[i].high >= bars[p].high) p = i;
+    for (i = p; i < n; i++) if (better(hi(i), hi(p))) p = i;
     if (n - 1 - p > CFG.pumpPeakAge) return none;
-    var low = Infinity, lowIdx = p;
-    for (i = Math.max(0, p - CFG.pumpLookback); i <= p; i++) { if (bars[i].low < low) { low = bars[i].low; lowIdx = i; } }
-    var rally = bars[p].high / low - 1;
+    var origin = down ? -Infinity : Infinity, lowIdx = p;
+    for (i = Math.max(0, p - CFG.pumpLookback); i <= p; i++) {
+      if (down ? lo(i) > origin : lo(i) < origin) { origin = lo(i); lowIdx = i; }
+    }
+    var rally = down ? 1 - bars[p].low / origin : bars[p].high / origin - 1;
     if (!(rally >= CFG.pumpMinPct) || p < 6) return none;
     var v1 = 0, v0 = 0, bulls = 0;
-    for (i = p - 3; i < p; i++) { v1 += bars[i].volume || 0; if (bars[i].close >= bars[i].open) bulls++; }
+    for (i = p - 3; i < p; i++) { v1 += bars[i].volume || 0; if (down ? bars[i].close < bars[i].open : bars[i].close >= bars[i].open) bulls++; }
     for (i = p - 6; i < p - 3; i++) v0 += bars[i].volume || 0;
     var volRatio = v0 > 0 ? v1 / v0 : 0;
     if (volRatio < CFG.pumpVolRatio || bulls < 2) return none;
     var stall = -1, kind = null;
     for (i = p; i < n; i++) {
       var b = bars[i], rng = b.high - b.low || 1e-9, s30 = sma(bars, CFG.smaPeriod, i);
-      if (b.close < b.open) { stall = i; kind = 'red'; }
+      if (down) {
+        if (b.close > b.open) { stall = i; kind = 'green'; }
+        else if (Math.abs(b.close - b.open) / rng <= CFG.stallBodyRatio) { stall = i; kind = 'doji'; }
+      } else if (b.close < b.open) { stall = i; kind = 'red'; }
       else if (Math.abs(b.close - b.open) / rng <= CFG.stallBodyRatio) { stall = i; kind = 'doji'; }
       else if (s30 != null && b.high >= s30 * 0.985 && b.close < s30) { stall = i; kind = 'sma30'; }
       if (stall >= 0) break;
     }
     return {
-      pumped: true, rallyPct: rally, rallyLow: low, peakIdx: p, peakHigh: bars[p].high, peakTime: bars[p].time,
+      pumped: true, rallyPct: rally, rallyLow: origin, peakIdx: p, peakHigh: down ? bars[p].low : bars[p].high, peakTime: bars[p].time,
       weeks: p - lowIdx,
       volRatio: volRatio, stallIdx: stall, stallKind: kind, stallTime: stall >= 0 ? bars[stall].time : null,
       confirmed: stall >= 0 && stall <= n - 2
@@ -710,6 +720,7 @@
     for (var pk = Math.max(0, n - 52); pk < n; pk++) { if (bars[pk].high > peak52) peak52 = bars[pk].high; }
     // short stop by structure: 2.5% above the highest high of the last two weekly candles (6% after a pump)
     var pump = pumpInfo(bars);
+    var dump = pumpInfo(bars, true);
     var shortStructStop = Math.max(bars[n - 1].high, n > 1 ? bars[n - 2].high : 0) * (1 + (pump.pumped ? CFG.pumpStopBufPct : CFG.shortStopBufPct));
     // the previous resistance/support level under a breakout entry (>=2 touches, not the entry zone itself)
     function prevLevelBelow(e) {
@@ -1101,6 +1112,11 @@
       });
       if (bestC) L = bestC.top;
       r.direction = 'long'; r.setup = 'breakout_retest'; r.status = 'watch';
+      // the pullback plan that was just replaced must not leave its dump-gate flag / text behind
+      if (dump.pumped) {
+        var pwi = r.disq.indexOf('pump_wait'); if (pwi !== -1) r.disq.splice(pwi, 1);
+        var dti = r.reasons.indexOf(dumpText()); if (dti !== -1) r.reasons.splice(dti, 1);
+      }
       r.entry = r.stop = r.target = null; r.aggr = null; r.ceiling = null;
       r.level = L; r.levelTouches = blk.touches;
       if (r.disq.indexOf('resistance_ahead') === -1) r.disq.push('resistance_ahead');
@@ -1136,6 +1152,12 @@
           if (res.reasons.indexOf(fibTxt) === -1) res.reasons.push(fibTxt);
         }
       }
+      if (kind === 'pullback' && dir === 'long' && dump.pumped && !dump.confirmed) {
+        p.pumpWait = dumpPayload();
+        var dTxt = dumpText();
+        if (res.reasons.indexOf(dTxt) === -1) res.reasons.push(dTxt);
+        if (res.disq.indexOf('pump_wait') === -1) res.disq.push('pump_wait');
+      }
       return p;
     }
     // PUMP gate text: why a short into a fast rally is on hold (or released).
@@ -1148,7 +1170,27 @@
     function pumpPayload() {
       return { rallyPct: Math.round(pump.rallyPct * 1000) / 10, weeks: pump.weeks, volRatio: Math.round(pump.volRatio * 100) / 100, peakHigh: pump.peakHigh, stall: pump.stallIdx >= 0 ? { kind: pump.stallKind, time: pump.stallTime } : null, confirmed: pump.confirmed };
     }
+    function dumpText() {
+      var head = 'המחיר ירד ' + Math.round(dump.rallyPct * 100) + '% ב-' + dump.weeks + ' שבועות בנרות חזקים ובמחזורים מתרחבים (x' + dump.volRatio.toFixed(1) + ') — ';
+      if (dump.stallIdx < 0) return head + 'לא נכנסים ללונג עד לעצירה במחיר: נר שבועי דוג׳י / ירוק. רק שבוע אחרי העצירה יינתן אישור כניסה';
+      return head + 'זוהתה עצירה (' + ({ green: 'נר ירוק', doji: 'נר דוג׳י' })[dump.stallKind] + ' ' + dump.stallTime + ') — להמתין לשבוע אישור נוסף בלי שפל חדש מתחת ' + fmt(dump.peakHigh) + '. רק אז אישור כניסה';
+    }
+    function dumpPayload() {
+      return { down: true, rallyPct: Math.round(dump.rallyPct * 1000) / 10, weeks: dump.weeks, volRatio: Math.round(dump.volRatio * 100) / 100, peakHigh: dump.peakHigh, stall: dump.stallIdx >= 0 ? { kind: dump.stallKind, time: dump.stallTime } : null, confirmed: dump.confirmed };
+    }
     function finalizeEntry(r, dir, entry, stopRef, a, px) {
+      // DUMP gate (mirror of the pump gate): no pullback long into a fast, high-volume drop until it stalls + one confirming week.
+      if (dir === 'long' && r.setup === 'pullback' && dump.pumped && !dump.confirmed) {
+        r.status = 'watch';
+        r.entry = r.stop = r.target = null; r.aggr = null;
+        if (r.disq.indexOf('pump_wait') === -1) r.disq.push('pump_wait');
+        r.reasons.push(dumpText());
+        if (r.plan) { r.plan.stage = 'await_reversal'; r.plan.pumpWait = dumpPayload(); }
+        var alD = alertFor(entry, px);
+        r.alertLevel = alD.level; r.alertSide = alD.side;
+        return r;
+      }
+      if (dir === 'long' && r.setup === 'pullback' && dump.pumped && dump.confirmed) r.reasons.push('אחרי ירידה של ' + Math.round(dump.rallyPct * 100) + '% — זוהתה עצירה (' + dump.stallTime + ') ועבר שבוע אישור: כניסה ללונג מאושרת');
       // PUMP gate: no short entry into a fast, high-volume rally until it stalls and one confirming week has passed.
       if (dir === 'short' && pump.pumped && !pump.confirmed && px < sma30) {
         r.status = 'watch';

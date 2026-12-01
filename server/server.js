@@ -1126,6 +1126,14 @@ const MIN_TURNOVER_TASE = parseFloat(process.env.MIN_TURNOVER_TASE || '1000000')
 const MIN_TURNOVER_US   = parseFloat(process.env.MIN_TURNOVER_US   || '10000000');   // $10M/day: thinner stocks (e.g. BATRA ~$2.8M) never get a signal
 function minTurnoverFor(sym) { return sym.endsWith('.TA') ? MIN_TURNOVER_TASE : MIN_TURNOVER_US; }
 function isTaseStock(sym) { return sym.endsWith('.TA') && !isIndexSym(sym); }
+// No shorts on anything listed in Tel Aviv — stocks AND the TA-35 index.
+function noShortSym(sym) { return /\.TA$/i.test(sym || ''); }
+// A breakout/breakdown "plan" is shown only once the 5th weekly candle is forming (4 completed closes beyond the level)
+// or later; pullback plans have no candle count. Earlier stages would sit on the board for weeks.
+function planDue(p) {
+  if (!p || p.kind === 'pullback') return true;
+  return p.stage === 'await_retest' || p.stage === 'entry' || (p.stage === 'holding' && (p.closes || 0) >= (p.needed || 5) - 1);
+}
 // Yahoo quotes TASE stocks in agorot (currency ILA) — divide by 100 to get ₪ turnover.
 function currencyDivisor(sym, currency) { return (sym.endsWith('.TA') && currency !== 'ILS') ? 100 : 1; }
 // bars: weekly (daysPerBar=5) or daily (1). Averages the last `count` COMPLETE bars
@@ -1261,7 +1269,7 @@ function pruneSignals() {
     }
     return s.ts >= cutoff && (Date.now() - (s.seen || s.ts)) < SIG_STALE_MS &&
       !(/\.TA$/i.test(s.sym || '') && dualUS.indexOf((s.sym || '').replace(/\.TA$/i, '')) !== -1) &&
-      !(s.direction === 'short' && isTaseStock(s.sym || '')) && !inEarnBlackout(s.earnDate) &&
+      !(s.direction === 'short' && noShortSym(s.sym)) && !inEarnBlackout(s.earnDate) && !(s.planOnly && !planDue(s.plan)) &&
       !(s.sma30 != null && s.price != null && ((s.direction === 'short' && s.price >= s.sma30) || (s.direction === 'long' && s.price < s.sma30))) &&
       (isIndexSym(s.sym || '') || (s.avgTurnover != null && s.avgTurnover >= minTurnoverFor(s.sym || '')));
   });
@@ -1398,8 +1406,8 @@ async function scanSignalsChunk() {
           };
           // "Plan" signal: a strong level not yet broken / still inside the 5-candle + retest wait.
           // Shown so the user SEES the setup forming, clearly marked "do not enter yet".
-          if (a && a.direction && a.entry == null && a.plan && a.plan.zone &&
-              !(a.direction === 'short' && isTaseStock(sym))) {
+          if (a && a.direction && a.entry == null && a.plan && a.plan.zone && planDue(a.plan) &&
+              !(a.direction === 'short' && noShortSym(sym))) {
             let pEarn = null;
             try { pEarn = await fetchEarningsDate(sym); } catch (e) { pEarn = null; }
             if (inEarnBlackout(pEarn)) { dropStale(null); return; }
@@ -1418,7 +1426,7 @@ async function scanSignalsChunk() {
             return;
           }
           if (!a || !a.direction || a.entry == null) { dropStale(null); return; }
-          if (a.direction === 'short' && isTaseStock(sym)) { dropStale(null); return; }   // no TASE stock shorts
+          if (a.direction === 'short' && noShortSym(sym)) { dropStale(null); return; }   // no shorts in Tel Aviv (stocks and TA-35)
           const armed = a.alertLevel != null && Math.abs(a.price - a.alertLevel) / a.alertLevel <= 0.015;
           if (a.status !== 'entry' && !armed) { dropStale(null); return; }
           let earnDate = null;
