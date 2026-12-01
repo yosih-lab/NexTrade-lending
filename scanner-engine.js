@@ -907,10 +907,18 @@
           res.reasons.push('חסר מחזור מסחר גבוה מהממוצע (' + Math.round(volNow.v / vMA * 100) + '% מ-Vol MA' + (volNow.partial ? ', הערכה לשבוע מלא' : '') + ') — כניסה רק עם מחזור מעל הממוצע');
           res.disq.push('low_entry_volume');
         }
-        if (!(rev && volOk) && nearSup && sup.touches >= CFG.touchSignificant) {
-          res.plan = makePlan('pullback', 'long', sup.price, sup.touches, 0, 'await_reversal', { volContracting: !!vol.contracting, volRatio: +vol.ratio.toFixed(2), zoneLo: sup.lo, zoneHi: sup.hi });
+        // AGGRESSIVE ENTRY: price is touching the support (a strong level, or SMA30) and there is no confirmation candle yet.
+        // The plan entry is then the support itself (entered immediately on the touch, no waiting for a confirming candle).
+        var aggSup = (!(rev && volOk) && nearSup && sup.touches >= CFG.touchSignificant) ? sup : null;
+        var aggSma = (!(rev && volOk) && nearSMAp && price >= sma30) ? { price: sma30 } : null;
+        var aggBase = aggSup && (!aggSma || aggSup.price >= aggSma.price) ? aggSup : (aggSma || aggSup);
+        if (aggBase) {
+          var isSmaBase = aggBase === aggSma;
+          res.plan = makePlan('pullback', 'long', aggBase.price, isSmaBase ? 0 : sup.touches, 0, 'await_reversal',
+            { volContracting: !!vol.contracting, volRatio: +vol.ratio.toFixed(2), zoneLo: isSmaBase ? aggBase.price : sup.lo, zoneHi: isSmaBase ? aggBase.price : sup.hi, aggrEntry: true, sma: isSmaBase });
           if (aheadPlan(res, res.plan.entry, res.plan.stop)) return res;
-          res.reasons.push('כניסה רק כשהמחיר עולה מהתמיכה עם נר היפוך ומחזור מסחר מעל הממוצע');
+          res.level = aggBase.price; res.levelTouches = isSmaBase ? 0 : sup.touches;
+          res.reasons.push('כניסה אגרסיבית: מיד על ' + (isSmaBase ? 'SMA30 ' : 'התמיכה ') + fmt(res.plan.entry) + ' (בלי נר אישור) | סולידית: להמתין לנר היפוך ירוק ומחזור מעל הממוצע');
         }
         if (rev && volOk) {
           if (vMA > 0) res.reasons.push('מחזור מסחר מעל הממוצע (' + Math.round(volNow.v / vMA * 100) + '% מ-Vol MA' + (volNow.partial ? ', הערכה לשבוע מלא' : '') + ')');
@@ -1184,10 +1192,13 @@
         }
       }
       if (kind === 'pullback' && dir === 'long' && dump.pumped && !dump.confirmed) {
-        p.pumpWait = dumpPayload();
-        var dTxt = dumpText();
-        if (res.reasons.indexOf(dTxt) === -1) res.reasons.push(dTxt);
-        if (res.disq.indexOf('pump_wait') === -1) res.disq.push('pump_wait');
+        // an aggressive entry on the support touch is the user's explicit choice: it stays visible, with a warning
+        if (extra && extra.aggrEntry) p.dumpWarn = dumpPayload(); else p.pumpWait = dumpPayload();
+        if (!(extra && extra.aggrEntry)) {
+          var dTxt = dumpText();
+          if (res.reasons.indexOf(dTxt) === -1) res.reasons.push(dTxt);
+          if (res.disq.indexOf('pump_wait') === -1) res.disq.push('pump_wait');
+        }
       }
       return p;
     }

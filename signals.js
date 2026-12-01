@@ -711,7 +711,7 @@
     if (p.kind === 'pullback') {
       idx = p.stage === 'entry' ? 3 : (p.stage === 'approach' ? 0 : (p.volContracting ? 2 : 1));
       steps = [
-        'חזרה לתמיכה ' + fmt(p.level, s.curr) + ' (' + p.touches + ' נגיעות)',
+        'חזרה לתמיכה ' + fmt(p.level, s.curr) + (p.sma ? ' (SMA30)' : ' (' + p.touches + ' נגיעות)'),
         'התכנסות עם מחזורי מסחר מתכווצים',
         'נר היפוך + מחזור מעל הממוצע',
         'כניסה ' + fmt(p.entry, s.curr)
@@ -753,6 +753,11 @@
         (pw.stall
           ? 'זוהתה עצירה (' + kindHe[pw.stall.kind] + ' · ' + pw.stall.time + ') — ממתינים לשבוע אישור נוסף בלי שיא חדש מעל ' + fmt(pw.peakHigh, s.curr) + '. רק אז אישור כניסה.'
           : 'ממתינים לעצירה: נר שבועי דוג׳י / אדום, או דחייה מ-SMA30 (אפשר בשילוב פיבונאצי). רק שבוע אחרי העצירה יינתן אישור כניסה.');
+    } else if (p.kind === 'pullback' && p.aggrEntry && p.stage !== 'entry') {
+      cls = 'near';
+      msg = '⚡ המחיר נוגע ב' + (p.sma ? '-SMA30 ' : 'תמיכה ') + lvl + (p.sma ? '' : ' (' + p.touches + ' נגיעות)') + ' — כניסה אגרסיבית אפשרית מיד על הרמה ' + fmt(p.entry, s.curr) +
+        ' (סטופ ' + fmt(p.stop, s.curr) + ' · יעד ' + fmt(p.target, s.curr) + '), בלי להמתין לנר אישור. סולידית: להמתין לנר היפוך ירוק ומחזור מעל הממוצע.' +
+        (p.dumpWarn ? ' ⚠️ המחיר ירד ' + p.dumpWarn.rallyPct + '% ב-' + p.dumpWarn.weeks + ' שבועות במחזורים מתרחבים — כניסה אגרסיבית כאן מסוכנת במיוחד.' : '');
     } else if (p.kind === 'pullback' && p.stage === 'approach') {
       msg = '⏳ אל תיכנס עדיין — המחיר עוד לא חזר לתמיכה ' + lvl + ' (' + p.touches + ' נגיעות). כניסה רק בחזרה אליה עם נר היפוך ומחזור מעל הממוצע.';
     } else if (p.kind === 'pullback' && p.stage !== 'entry') {
