@@ -173,6 +173,30 @@
     return 'range';
   }
 
+  // An uptrend is NOT over just because the last bounce topped lower than the peak. Dow: it holds until the swing low
+  // that STARTED the last impulse leg breaks. Mixed read (lower high + higher low) after an impulse that made a higher
+  // high on a higher low, price above a rising SMA30 and still above that origin low => the trend is still up and the
+  // move is a correction (CRWD: 218 -> 287 impulse from the 174 low, then 213 low and a 257 bounce = pullback, not a range).
+  function uptrendIntact(bars) {
+    var n = bars.length, zz = zigzag(structureSwings(bars));
+    var highs = zz.filter(function (s) { return s.type === 'high'; });
+    if (highs.length < 3) return false;
+    var h2 = highs[highs.length - 1], h1 = highs[highs.length - 2], h0 = highs[highs.length - 3], t = CFG.trendTol;
+    if (!(h2.price < h1.price * (1 - t)) || !(h1.price > h0.price * (1 + t))) return false;
+    var orig = null, prevLow = null, i;
+    zz.forEach(function (s) {
+      if (s.type !== 'low') return;
+      if (s.idx > h0.idx && s.idx < h1.idx && (!orig || s.price < orig.price)) orig = s;
+    });
+    if (!orig) return false;
+    zz.forEach(function (s) { if (s.type === 'low' && s.idx < h0.idx) prevLow = s; });
+    if (!prevLow || !(orig.price > prevLow.price * (1 - t))) return false;
+    var s30 = sma(bars, CFG.smaPeriod), s30b = n > CFG.slopeLookback + CFG.smaPeriod ? sma(bars, CFG.smaPeriod, n - 1 - CFG.slopeLookback) : null;
+    if (s30 == null || s30b == null || !(s30 > s30b) || bars[n - 1].close < s30 * 0.97) return false;
+    for (i = h1.idx + 1; i < n; i++) { if (bars[i].close < orig.price) return false; }
+    return true;
+  }
+
   // Trend used everywhere (analyze + trendDuration). The still-forming swing may flag a
   // downtrend, but while price holds ABOVE SMA30 that provisional read is ignored and only
   // confirmed swings count (a 1-2 week bounce after a sharp dip must not flip an uptrend).
@@ -182,9 +206,10 @@
       var s = sma(bars, CFG.smaPeriod);
       if (s != null && bars[bars.length - 1].close >= s) {
         var conf = classifyTrend(findSwings(bars.slice(0, bars.length - 1)));
-        if (conf !== 'down') return conf;
+        if (conf !== 'down') t = conf;
       }
     }
+    if (t === 'range' && uptrendIntact(bars)) return 'up';
     return t;
   }
 
