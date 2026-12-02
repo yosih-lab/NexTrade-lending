@@ -1,5 +1,5 @@
 // NexTrade Service Worker — PWA offline support
-var CACHE = 'nextrade-v157';
+var CACHE = 'nextrade-v158';
 var STATIC = [
   '/',
   '/index.html',
@@ -46,6 +46,33 @@ self.addEventListener('activate', function(e) {
     })
   );
   self.clients.claim();
+});
+
+// Web push: a new entry signal from the server shows as a phone notification, even when the app is closed.
+self.addEventListener('push', function(e) {
+  var d = {};
+  try { d = e.data ? e.data.json() : {}; } catch (err) { d = { body: e.data ? e.data.text() : '' }; }
+  e.waitUntil(self.registration.showNotification(d.title || 'NexTrade · איתות כניסה', {
+    body: d.body || '',
+    icon: '/icons/icon-192.png',
+    badge: '/icons/icon-192.png',
+    tag: d.tag || 'nt-signal',
+    renotify: true,
+    dir: 'rtl',
+    lang: 'he',
+    data: { url: d.url || '/index.html?from=home&tab=signals' }
+  }));
+});
+self.addEventListener('notificationclick', function(e) {
+  e.notification.close();
+  var target = (e.notification.data && e.notification.data.url) || '/index.html?from=home&tab=signals';
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function(list) {
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      if ('focus' in c) { c.postMessage({ type: 'nt-open-signals' }); return c.focus(); }
+    }
+    return self.clients.openWindow ? self.clients.openWindow(target) : null;
+  }));
 });
 
 // Fetch strategy

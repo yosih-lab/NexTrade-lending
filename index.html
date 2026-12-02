@@ -2695,6 +2695,17 @@
     }
     .sf-tab:hover { color:var(--text); }
     .sf-tab.active { color:var(--accent); border-bottom-color:var(--accent); }
+    .sf-tab-badge { display:inline-flex; align-items:center; justify-content:center; min-width:18px; height:18px; padding:0 5px; margin-right:.4rem; border-radius:999px;
+      background:#e53935; color:#fff; font-size:.68rem; font-weight:800; line-height:1; vertical-align:middle; box-shadow:0 0 0 2px var(--surface), 0 0 10px rgba(229,57,53,.55); }
+    .sf-tab-badge[hidden] { display:none; }
+    .sf-tab-badge.pop { animation:sfbadgepop .5s ease; }
+    @keyframes sfbadgepop { 0% { transform:scale(.4); } 60% { transform:scale(1.35); } 100% { transform:scale(1); } }
+    .sf-push { display:flex; align-items:center; gap:.7rem; max-width:1000px; margin:0 auto .7rem; padding:.55rem .9rem; border:1px solid rgba(245,166,35,.45); border-radius:12px;
+      background:linear-gradient(135deg,rgba(245,166,35,.14),rgba(245,166,35,.04)); font-size:.8rem; font-weight:700; color:var(--text); }
+    .sf-push span { flex:1; }
+    .sf-push button { border:0; border-radius:8px; padding:.4rem .9rem; font-weight:800; font-family:Heebo,sans-serif; cursor:pointer; background:linear-gradient(135deg,#f5a623,#ffd27a); color:#1a1a1a; }
+    .sf-push.on { border-color:rgba(38,166,154,.5); background:linear-gradient(135deg,rgba(38,166,154,.14),rgba(38,166,154,.04)); }
+    .sf-push.on button { background:transparent; color:var(--text-muted); border:1px solid var(--border); font-weight:700; }
     .sf-body { flex:1; overflow-y:auto; overflow-x:hidden; padding:1rem; }
     /* ---- risk management tab / banner / disclaimer ---- */
     .sf-tab-risk { background:linear-gradient(135deg,#f5a623,#ffd27a); -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent; color:transparent; animation:rkglow 2.4s ease-in-out infinite; }
@@ -3227,6 +3238,7 @@
     }
     /* stock filter combo (my trades) */
     .tsf-wrap { position:relative; margin:0 0 .8rem; }
+    .sf-hist-filter { max-width:1000px; margin:0 auto; }
     .tsf-btn { display:flex; align-items:center; gap:.5rem; width:100%; padding:.6rem .85rem; border-radius:10px; background:var(--surface); border:1px solid var(--border); color:#fff; font-size:.88rem; font-weight:800; cursor:pointer; font-family:Heebo,sans-serif; text-align:start; }
     .tsf-btn:hover, .tsf-btn.on { border-color:rgba(61,127,255,.7); }
     .tsf-btn.on { background:rgba(61,127,255,.12); }
@@ -3866,10 +3878,10 @@
   </header>
   <nav class="sf-tabs">
     <button class="sf-tab" data-tab="risk" onclick="NTSignals.switchTab('risk')"><span class="sf-tab-risk">🛡️ ניהול סיכונים</span></button>
-    <button class="sf-tab active" data-tab="signals" onclick="NTSignals.switchTab('signals')">איתותים</button>
+    <button class="sf-tab active" data-tab="signals" onclick="NTSignals.switchTab('signals')">איתותים<span class="sf-tab-badge" id="sfSigBadge" hidden>0</span></button>
     <button class="sf-tab" data-tab="trades" onclick="NTSignals.switchTab('trades')">העסקאות שלי</button>
-    <button class="sf-tab" data-tab="ai" onclick="NTSignals.switchTab('ai')">🤖 ניתוח AI למניות</button>
     <button class="sf-tab" data-tab="history" onclick="NTSignals.switchTab('history')">היסטוריה</button>
+    <button class="sf-tab" data-tab="ai" onclick="NTSignals.switchTab('ai')">🤖 ניתוח AI למניות</button>
     <button class="sf-tab" data-tab="alerts" onclick="NTSignals.switchTab('alerts')">🔔 יומן</button>
   </nav>
   <div class="sf-body" id="sfBody"></div>
@@ -3930,7 +3942,7 @@
 <script src="stockpanel.js?v=20261122a"></script>
 <script src="drawing.js?v=20261019b"></script>
 <script src="features.js?v=20261018j"></script>
-<script src="signals.js?v=20261201c"></script>
+<script src="signals.js?v=20261203a"></script>
 <script src="plan-overlay.js?v=20261030c"></script>
 
 <!-- CHART SETTINGS MODAL (opened from the right-click "Settings..." menu item) -->

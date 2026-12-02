@@ -579,6 +579,7 @@ async function seedAndStart() {
   }
   const total = await countUsers();
   app.listen(PORT, () => console.log('[NexTrade] ✓ Server ready on port', PORT, '— users:', total));
+  await initPush();
 
   // Start the server-side signal scanner: load any persisted signals, then scan
   // the universe in rotating chunks on a schedule (also woken on-demand by /api/signals).
@@ -822,7 +823,7 @@ const US_KEYS = {
 };
 function usOut(state) {
   const out = {};
-  Object.keys(state || {}).forEach(k => { if (state[k] && state[k].v !== undefined) out[k] = { v: state[k].v, n: state[k].n || 1 }; });
+  Object.keys(state || {}).forEach(k => { if (US_KEYS[k] && state[k] && state[k].v !== undefined) out[k] = { v: state[k].v, n: state[k].n || 1 }; });
   return out;
 }
 app.get('/api/userstate', requireAuth, async (req, res) => {
@@ -874,6 +875,167 @@ app.put('/api/userstate', requireAuth, async (req, res) => {
     res.status(500).json({ error: 'שגיאה בשמירת הנתונים' });
   }
 });
+
+// ── WEB PUSH (phone notifications for every new entry signal) ─────
+// Keys: VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY env vars when set; otherwise generated once and kept in Supabase
+// (signals table, row "__vapid__", ts 0 so it is never loaded as a signal) so subscriptions survive restarts.
+// Subscriptions live in the user's own state row (key "_push"), never exposed through /api/userstate.
+let webpush = null;
+try { webpush = require('web-push'); } catch (e) { console.warn('[Push] web-push not installed — push disabled'); }
+let _pushReady = false, _vapidPub = null;
+const _pushSubs = new Map();        // userId -> [{ endpoint, keys:{p256dh,auth}, ts }]
+const _pushedAt = {};               // sym|dir -> ts of the last push (no repeats within 12 h)
+let _pushOnlyAfter = 0;
+
+const VAPID_FILE = path.join(__dirname, 'vapid.json');
+async function loadVapid() {
+  if (supabase) {
+    const { data, error } = await supabase.from('signals').select('payload').eq('key', '__vapid__').maybeSingle();
+    if (!error && data && data.payload && data.payload.pub && data.payload.priv) return data.payload;
+    return null;
+  }
+  try { return JSON.parse(fs.readFileSync(VAPID_FILE, 'utf8')); } catch (e) { return null; }
+}
+async function saveVapid(v) {
+  if (supabase) {
+    const { error } = await supabase.from('signals').upsert({ key: '__vapid__', ts: 0, sym: '__vapid__', payload: { key: '__vapid__', pub: v.pub, priv: v.priv } }, { onConflict: 'key' });
+    if (error) console.error('[Push] could not persist VAPID keys (' + error.message + ') — set VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY env vars');
+    return;
+  }
+  try { fs.writeFileSync(VAPID_FILE, JSON.stringify(v)); } catch (e) {}
+}
+async function loadPushSubs() {
+  let rows = [];
+  if (supabase) {
+    const { data, error } = await supabase.from('watchlists').select('user_id, symbols');
+    if (error) { console.error('[Push] load subs error:', error.message); return; }
+    rows = (data || []).map(r => ({ id: r.user_id, v: r.symbols }));
+  } else {
+    const map = loadWlMem();
+    rows = Object.keys(map).map(id => ({ id: id, v: map[id] }));
+  }
+  rows.forEach(r => {
+    const st = normWl(r.v).state;
+    if (st._push && Array.isArray(st._push.v) && st._push.v.length) _pushSubs.set(String(r.id), st._push.v);
+  });
+  console.log('[Push] subscribers loaded:', _pushSubs.size);
+}
+async function initPush() {
+  if (!webpush) return;
+  try {
+    let pub = process.env.VAPID_PUBLIC_KEY, priv = process.env.VAPID_PRIVATE_KEY;
+    if (!pub || !priv) {
+      const saved = await loadVapid();
+      if (saved) { pub = saved.pub; priv = saved.priv; }
+      else { const k = webpush.generateVAPIDKeys(); pub = k.publicKey; priv = k.privateKey; await saveVapid({ pub: pub, priv: priv }); console.log('[Push] generated new VAPID keys'); }
+    }
+    webpush.setVapidDetails(process.env.VAPID_SUBJECT || ('mailto:' + (process.env.ADMIN_EMAIL || 'admin@getnexttrade.com')), pub, priv);
+    _vapidPub = pub; _pushReady = true;
+    _pushOnlyAfter = Date.now() + 60 * 1000;
+    await loadPushSubs();
+    console.log('[NexTrade] ✓ Web push ready');
+  } catch (e) { console.error('[Push] init failed:', e.message); }
+}
+// Persist one user's subscription list in their state row and mirror it in memory.
+async function setUserPushSubs(userId, fn) {
+  const raw = await getWatchlist(userId);
+  if (raw === null) throw new Error('state unavailable');
+  const prev = normWl(raw);
+  const state = Object.assign({}, prev.state);
+  const cur = (state._push && Array.isArray(state._push.v)) ? state._push.v.slice() : [];
+  const next = fn(cur);
+  state._push = { v: next, n: ((state._push && state._push.n) || 0) + 1, t: Date.now() };
+  const row = prev.hasMeta ? { l: prev.symbols, c: prev.colors, n: prev.names, s: state } : { l: prev.symbols, s: state, nm: 1 };
+  await setWatchlist(userId, row);
+  if (next.length) _pushSubs.set(String(userId), next); else _pushSubs.delete(String(userId));
+  return next;
+}
+function validSub(s) {
+  return s && typeof s === 'object' && typeof s.endpoint === 'string' && /^https:\/\//.test(s.endpoint) && s.endpoint.length <= 800 &&
+    s.keys && typeof s.keys.p256dh === 'string' && typeof s.keys.auth === 'string' && s.keys.p256dh.length <= 200 && s.keys.auth.length <= 100;
+}
+app.get('/api/push/key', requireAuth, (req, res) => {
+  if (!_pushReady) return res.status(503).json({ error: 'התראות פוש אינן זמינות כרגע' });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ key: _vapidPub });
+});
+app.post('/api/push/subscribe', requireAuth, async (req, res) => {
+  const sub = req.body && req.body.subscription;
+  if (!_pushReady) return res.status(503).json({ error: 'התראות פוש אינן זמינות כרגע' });
+  if (!validSub(sub)) return res.status(400).json({ error: 'מנוי לא תקין' });
+  try {
+    const clean = { endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth }, ts: Date.now() };
+    // one browser belongs to one account: drop this endpoint from any other user first
+    for (const [uid, list] of Array.from(_pushSubs.entries())) {
+      if (String(uid) !== String(req.user.id) && list.some(s => s.endpoint === clean.endpoint)) {
+        await setUserPushSubs(uid, cur => cur.filter(s => s.endpoint !== clean.endpoint)).catch(() => {});
+      }
+    }
+    await setUserPushSubs(req.user.id, cur => cur.filter(s => s.endpoint !== clean.endpoint).concat([clean]).slice(-5));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('[Push] subscribe error:', e.message);
+    res.status(500).json({ error: 'שגיאה בהפעלת ההתראות' });
+  }
+});
+app.post('/api/push/unsubscribe', requireAuth, async (req, res) => {
+  const ep = req.body && req.body.endpoint;
+  if (typeof ep !== 'string') return res.status(400).json({ error: 'endpoint חסר' });
+  try {
+    await setUserPushSubs(req.user.id, cur => cur.filter(s => s.endpoint !== ep));
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: 'שגיאה בכיבוי ההתראות' }); }
+});
+app.post('/api/push/test', requireAuth, async (req, res) => {
+  if (!_pushReady) return res.status(503).json({ error: 'התראות פוש אינן זמינות כרגע' });
+  const list = _pushSubs.get(String(req.user.id)) || [];
+  if (!list.length) return res.status(404).json({ error: 'אין מכשיר רשום להתראות' });
+  const n = await pushToSubs(req.user.id, list, { title: 'NexTrade · בדיקה', body: '✅ התראות פוש פועלות — כך תיראה הודעה על איתות כניסה חדש', tag: 'nt-test' });
+  res.json({ ok: n > 0, sent: n });
+});
+// Send one payload to every device of a user; dead subscriptions (404/410) are removed. Returns how many were sent.
+async function pushToSubs(userId, list, payload) {
+  let sent = 0;
+  const body = JSON.stringify(payload);
+  for (const sub of list) {
+    try {
+      await webpush.sendNotification(sub, body, { TTL: 6 * 3600, urgency: 'high' });
+      sent++;
+    } catch (e) {
+      if (e && (e.statusCode === 404 || e.statusCode === 410)) {
+        await setUserPushSubs(userId, cur => cur.filter(s => s.endpoint !== sub.endpoint)).catch(() => {});
+      } else console.error('[Push] send failed:', e && (e.statusCode || e.message));
+    }
+  }
+  return sent;
+}
+async function pushNewEntry(sig) {
+  if (!_pushReady || !sig || Date.now() < _pushOnlyAfter || !_pushSubs.size) return;
+  const dk = sig.sym + '|' + sig.direction;
+  if (_pushedAt[dk] && Date.now() - _pushedAt[dk] < 12 * 3600e3) return;
+  _pushedAt[dk] = Date.now();
+  const fmtN = (x) => (x == null ? '' : String(Math.round(x * 100) / 100));
+  const disp = sig.sym === 'TA35.TA' ? 'ת״א 35' : sig.sym.replace('.TA', '');
+  const payload = {
+    title: 'NexTrade · איתות כניסה',
+    body: (sig.direction === 'short' ? '🔴 שורט ' : '🟢 לונג ') + disp + ' — כניסה ' + (sig.curr || '') + fmtN(sig.entry) +
+          ' · סטופ ' + (sig.curr || '') + fmtN(sig.stop) + ' · יעד ' + (sig.curr || '') + fmtN(sig.target) + (sig.rr ? ' (1:' + sig.rr + ')' : ''),
+    tag: 'sig_' + dk,
+    url: '/index.html?from=home&tab=signals'
+  };
+  const visible = {};   // tier -> Set of signal keys that tier may see right now
+  for (const [uid, list] of Array.from(_pushSubs.entries())) {
+    try {
+      const user = await getUserById(uid);
+      if (!user) { _pushSubs.delete(uid); continue; }
+      const tier = resolvePlan(user).tier;
+      if (!visible[tier]) visible[tier] = new Set(signalsForPlan(tier).signals.map(s => s.key));
+      if (!visible[tier].has(sig.key)) continue;
+      await pushToSubs(uid, list, payload);
+    } catch (e) { console.error('[Push] user send error:', e.message); }
+  }
+  console.log('[Push] new entry', dk, '→ subscribers:', _pushSubs.size);
+}
 
 // ── ADMIN ROUTES ──────────────────────────────────────────────────
 
@@ -1364,6 +1526,7 @@ async function scanSignalsChunk() {
     INDEX_SYMS.forEach(s => { if (chunk.indexOf(s) === -1) chunk.push(s); });
 
     let added = 0;
+    const newEntries = [];
     for (let i = 0; i < chunk.length; i += SIG_CONCURRENCY) {
       const group = chunk.slice(i, i + SIG_CONCURRENCY);
       await Promise.all(group.map(async (sym) => {
@@ -1443,7 +1606,7 @@ async function scanSignalsChunk() {
           sig.earnDate = earnDate || null;
           sig.earnEst = earnDate ? earnIsEst(sym) : false;
           if (_sigDismissed.has(sig.key)) return;
-          if (!_sigByKey[sig.key]) added++;
+          if (!_sigByKey[sig.key]) { added++; if (sig.tracked && !sig.planOnly) newEntries.push(sig); }
           _sigByKey[sig.key] = sig;
         } catch (e) { /* skip symbol on error */ }
       }));
@@ -1452,6 +1615,8 @@ async function scanSignalsChunk() {
     _sigStore = Object.keys(_sigByKey).map(k => _sigByKey[k]);
     pruneSignals();
     _lastSigScan = Date.now();
+    // phone push for every NEW entry signal that survived pruning
+    newEntries.forEach(s => { if (_sigByKey[s.key]) pushNewEntry(_sigByKey[s.key]).catch(e => console.error('[Push] send error:', e.message)); });
     if (added) console.log('[Signals] +' + added + ' new · total', _sigStore.length, '· offset', _scanOffset);
     // best-effort persistence
     if (supabase && added) { persistSignals().catch(() => {}); }

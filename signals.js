@@ -273,21 +273,22 @@
     }
     return Object.assign({}, loc && typeof loc === 'object' ? loc : {}, srv && typeof srv === 'object' ? srv : {});
   }
-  // Visible sync status (shown on the signals and "my trades" pages) so a failure is never silent.
-  var US_BUILD = '20261113b';
-  var _usSt = { state: 'idle', t: 0, msg: '' };
+  // Sync runs silently in the background. The status line is shown ONLY for a real, lasting problem:
+  // the session expired, the server is down (503), or several attempts in a row failed.
+  var US_BUILD = '20261203a';
+  var _usSt = { state: 'idle', t: 0, msg: '', fails: 0, hard: false };
   function usLine() {
-    var s = _usSt, txt, cls = s.state;
-    var hm = s.t ? new Date(s.t).toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' }) : '';
-    if (!authToken()) { txt = '⚠️ לא מחובר לחשבון — הנתונים נשמרים רק במכשיר הזה'; cls = 'err'; }
-    else if (s.state === 'busy') txt = '⏳ מסנכרן עם החשבון…';
-    else if (s.state === 'ok') txt = '☁️ מסונכרן עם החשבון · ' + hm + ' · v' + US_BUILD + ' · לחץ לרענון';
-    else if (s.state === 'err') txt = '⚠️ הסנכרון נכשל (' + s.msg + ') · לחץ לנסות שוב';
-    else txt = '☁️ סנכרון חשבון · לחץ לרענון';
-    return '<div id="usSyncLine" class="us-sync ' + cls + '" title="גרסה ' + US_BUILD + '" onclick="NTSignals.syncNow()">' + txt + '</div>';
+    var s = _usSt;
+    if (!authToken()) return '<div id="usSyncLine" class="us-sync err" title="גרסה ' + US_BUILD + '">⚠️ לא מחובר לחשבון — הנתונים נשמרים רק במכשיר הזה</div>';
+    if (s.state === 'err' && (s.hard || s.fails >= 3)) {
+      return '<div id="usSyncLine" class="us-sync err" title="גרסה ' + US_BUILD + '" onclick="NTSignals.syncNow()">⚠️ בעיית חיבור לשרת (' + s.msg + ') · הנתונים שמורים במכשיר ויסונכרנו אוטומטית · לחץ לנסות שוב</div>';
+    }
+    return '<div id="usSyncLine" class="us-sync" hidden></div>';
   }
-  function usSetSt(state, msg) {
-    _usSt = { state: state, t: Date.now(), msg: msg || '' };
+  function usSetSt(state, msg, hard) {
+    if (state === 'busy' && _usSt.state === 'err') return;   // keep the problem line steady while it retries
+    var fails = state === 'err' ? (_usSt.fails || 0) + 1 : (state === 'ok' ? 0 : (_usSt.fails || 0));
+    _usSt = { state: state, t: Date.now(), msg: msg || '', fails: fails, hard: state === 'err' && !!hard };
     var el = document.getElementById('usSyncLine');
     if (el) el.outerHTML = usLine();
   }
@@ -327,7 +328,7 @@
       body: JSON.stringify({ items: items })
     }).then(function (res) {
       var e = usErr(res);
-      if (e) { usSetSt('err', e); return; }
+      if (e) { usSetSt('err', e, res.status === 401 || res.status === 403); return; }
       var m2 = usMeta(), changed = false, srvItems = res.data.items || {};
       keys.forEach(function (k) {
         var srv = srvItems[k]; if (!srv) return;
@@ -380,7 +381,7 @@
       .then(function (res) {
         _usPulling = false;
         var e = usErr(res);
-        if (e) { usSetSt('err', e); return; }
+        if (e) { usSetSt('err', e, res.status === 401 || res.status === 403); return; }
         usSetSt('ok');
         usApply(res.data.items);
       });
@@ -530,6 +531,101 @@
         render();
       })
       .catch(function () {});
+  }
+
+  // ---------- red badge on the "signals" tab: how many entry signals are live right now ----------
+  var _badgeN = null;
+  function updateSigBadge() {
+    var el = document.getElementById('sfSigBadge');
+    if (!el) return;
+    var n = 0;
+    try {
+      dedupedSignals().forEach(function (s) { var k = signalStatus(s).key; if (k === 'now' || k === 'active') n++; });
+    } catch (e) { return; }
+    el.hidden = n === 0;
+    el.textContent = n > 99 ? '99+' : String(n);
+    if (_badgeN != null && n > _badgeN) { el.classList.remove('pop'); void el.offsetWidth; el.classList.add('pop'); }
+    _badgeN = n;
+    try { if (navigator.setAppBadge) { if (n) navigator.setAppBadge(n); else navigator.clearAppBadge(); } } catch (e) {}
+  }
+
+  // ---------- phone push notifications (Web Push) for every new entry signal ----------
+  var PUSH_OK = !!(window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window);
+  var _push = { on: false, busy: false, msg: '' };
+  function b64ToU8(b64) {
+    var pad = '='.repeat((4 - b64.length % 4) % 4), s = (b64 + pad).replace(/-/g, '+').replace(/_/g, '/'), raw = atob(s), out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+  function pushApi(path, method, body) {
+    var tok = authToken();
+    return fetch(apiBase() + path, {
+      method: method || 'GET',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + tok },
+      body: body ? JSON.stringify(body) : undefined
+    }).then(function (r) { return r.json().catch(function () { return null; }).then(function (d) { return { status: r.status, data: d }; }); });
+  }
+  function pushRegistration() { return navigator.serviceWorker.ready; }
+  function pushOff() { try { return localStorage.getItem('nt_push_off') === '1'; } catch (e) { return false; } }
+  function setPushOff(v) { try { if (v) localStorage.setItem('nt_push_off', '1'); else localStorage.removeItem('nt_push_off'); } catch (e) {} }
+  // Make sure this browser's subscription is known to the server for the logged-in account (idempotent).
+  function pushSync(createIfGranted) {
+    if (!PUSH_OK || !authToken() || Notification.permission !== 'granted') return Promise.resolve();
+    return pushRegistration().then(function (reg) {
+      return reg.pushManager.getSubscription().then(function (sub) {
+        if (sub) return sub;
+        if (!createIfGranted) return null;
+        return pushApi('/api/push/key').then(function (k) {
+          if (!k.data || !k.data.key) return null;
+          return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(k.data.key) });
+        });
+      });
+    }).then(function (sub) {
+      if (!sub) { _push.on = false; return; }
+      return pushApi('/api/push/subscribe', 'POST', { subscription: sub.toJSON() }).then(function (r) { _push.on = !!(r.data && r.data.ok); });
+    }).catch(function () {});
+  }
+  function pushEnable() {
+    if (!PUSH_OK || _push.busy) return;
+    _push.busy = true; _push.msg = ''; setPushOff(false);
+    Notification.requestPermission().then(function (perm) {
+      if (perm !== 'granted') { _push.msg = 'ההתראות נחסמו בדפדפן — אפשר לאפשר אותן בהגדרות האתר'; return; }
+      return pushSync(true).then(function () { if (!_push.on) _push.msg = 'לא הצלחנו להפעיל התראות כרגע — נסה שוב בעוד רגע'; });
+    }).catch(function () { _push.msg = 'לא הצלחנו להפעיל התראות כרגע'; }).then(function () { _push.busy = false; try { render(); } catch (e) {} });
+  }
+  function pushDisable() {
+    if (!PUSH_OK) return;
+    setPushOff(true);
+    pushRegistration().then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (sub) {
+      if (!sub) return;
+      var ep = sub.endpoint;
+      return sub.unsubscribe().then(function () { return pushApi('/api/push/unsubscribe', 'POST', { endpoint: ep }); });
+    }).catch(function () {}).then(function () { _push.on = false; try { render(); } catch (e) {} });
+  }
+  function pushTest() {
+    pushApi('/api/push/test', 'POST').then(function (r) {
+      _push.msg = r.data && r.data.ok ? 'נשלחה הודעת בדיקה' : ((r.data && r.data.error) || 'השליחה נכשלה');
+      try { render(); } catch (e) {}
+      setTimeout(function () { _push.msg = ''; try { render(); } catch (e) {} }, 6000);
+    }).catch(function () {});
+  }
+  function pushBanner() {
+    var iosWeb = /iphone|ipad|ipod/i.test(navigator.userAgent || '') && !(window.navigator.standalone || (window.matchMedia && matchMedia('(display-mode: standalone)').matches));
+    if (!authToken()) return '';
+    if (!PUSH_OK) {
+      return iosWeb ? '<div class="sf-push"><span>📲 לקבלת התראות פוש באייפון: הוסף את NexTrade למסך הבית (שיתוף ← "הוסף למסך הבית") ופתח משם</span></div>' : '';
+    }
+    if (Notification.permission === 'denied') return '';
+    if (_push.on && Notification.permission === 'granted') {
+      return '<div class="sf-push on"><span>🔔 התראות פוש פעילות — תקבל הודעה לטלפון על כל איתות כניסה חדש ' + esc(_push.msg) + '</span><button type="button" onclick="NTSignals.pushTest()">בדיקה</button><button type="button" onclick="NTSignals.pushDisable()">כבה</button></div>';
+    }
+    return '<div class="sf-push"><span>🔔 רוצה הודעה לטלפון על כל איתות כניסה? ' + esc(_push.msg) + '</span>' +
+      '<button type="button" onclick="NTSignals.pushEnable()"' + (_push.busy ? ' disabled' : '') + '>הפעל התראות</button></div>';
+  }
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', function (e) {
+      if (e.data && e.data.type === 'nt-open-signals') { try { show(); switchTab('signals'); } catch (er) {} }
+    });
   }
 
   // Index / commodity / forex tickers are shown with readable names (e.g. ^GSPC → S&P 500).
@@ -1002,18 +1098,31 @@
   }
 
   // ---------- "my trades" dashboard: winners / losers / success rate + two donut charts ----------
-  // Winners / losers count REALIZED (closed) trades only, so closing a trade moves these numbers immediately.
+  // A position is counted ONCE however many times it was sold: every sale of the same position (same stock + direction,
+  // same opening) is a partial close of one trade, and the win/lose verdict is the position's total realized P&L.
+  // Selling out and buying again opens a new position (new openTs) that counts again.
+  function posOutcome(closedList) {
+    var by = {}, o = { n: 0, win: 0, lose: 0 };
+    closedList.forEach(function (t) {
+      var k = t.sym + '|' + t.dir + '|' + (t.openTs || t.id);
+      by[k] = (by[k] || 0) + tClosedPnl(t);
+    });
+    Object.keys(by).forEach(function (k) { o.n++; if (by[k] >= 0) o.win++; else o.lose++; });
+    return o;
+  }
+  // Winners / losers count REALIZED (closed) positions only, so closing a trade moves these numbers immediately.
   function tradeStats() {
-    var trades = loadTrades(), s = { win: 0, lose: 0, openUs: 0, openIl: 0, open: 0 };
+    var trades = loadTrades(), s = { win: 0, lose: 0, openUs: 0, openIl: 0, open: 0 }, closed = [];
     trades.forEach(function (t) {
       if (t.status === 'open') {
         s.open++;
         if (tGroup(t) === 'il') s.openIl++; else s.openUs++;
         return;
       }
-      var v = tClosedPnl(t);
-      if (v >= 0) s.win++; else s.lose++;
+      closed.push(t);
     });
+    var po = posOutcome(closed);
+    s.win = po.win; s.lose = po.lose;
     s.rate = (s.win + s.lose) ? Math.round(s.win / (s.win + s.lose) * 100) : null;
     return s;
   }
@@ -1257,7 +1366,7 @@
       '<span class="rk-banner-ic">🛡️</span>' +
       '<span class="rk-banner-txt"><b>לפני שנכנסים לעסקה - נהל סיכונים</b><small>כלל ה-1%, סטופ לוס ויחס סיכוי/סיכון · לחץ לקריאה</small></span>' +
       '<span class="rk-banner-go">←</span></button>';
-    return trialStripHtml() + earnBannerHtml() + riskBanner + usLine() + live + toolbar + '<div id="sigDyn">' + renderSigDyn() + '</div>';
+    return trialStripHtml() + earnBannerHtml() + riskBanner + pushBanner() + usLine() + live + toolbar + '<div id="sigDyn">' + renderSigDyn() + '</div>';
   }
 
   // TASE stocks are quoted in agorot by Yahoo: show/compute everything in shekels (÷100).
@@ -1323,50 +1432,52 @@
     return '<div class="sf-stat"><div class="sf-stat-label">' + label + '</div><div class="sf-stat-val ' + (cls || '') + '">' + val + '</div></div>';
   }
 
-  // ---------- "my trades": multi-select stock filter (combo box) ----------
-  // Empty selection = all stocks. The filter narrows the list of open trades (and each market's summary boxes);
-  // the portfolio overview (donuts and win/lose boxes) always covers every trade.
-  var _tf = { sel: {}, open: false };
+  // ---------- stock filter (combo box) shared by "my trades" and "history" ----------
+  // Empty selection = all stocks. In "my trades" it narrows the open trades (and each market's summary boxes), in
+  // "history" the closed ones; the portfolio overview (donuts and win/lose boxes) always covers every trade.
+  var _tfT = { sel: {}, open: false }, _tfH = { sel: {}, open: false };
+  function tfState() { return activeTab === 'history' ? _tfH : _tfT; }
   function tfSymbols() {
-    var seen = {}, out = [];
+    var seen = {}, out = [], want = activeTab === 'history' ? 'closed' : 'open';
     loadTrades().forEach(function (t) {
-      if (t.status !== 'open' || seen[t.sym]) return;
+      if (t.status !== want || seen[t.sym]) return;
       seen[t.sym] = true; out.push(t);
     });
     out.sort(function (a, b) { return dispSym(a.sym) < dispSym(b.sym) ? -1 : 1; });
     return out;
   }
-  // selected symbols that still have an open trade; null = no filter (nothing selected, or everything selected)
+  // selected symbols that still have a trade in this view; null = no filter (nothing selected, or everything selected)
   function tfActiveSet() {
-    var syms = tfSymbols(), set = {}, n = 0;
-    syms.forEach(function (t) { if (_tf.sel[t.sym]) { set[t.sym] = true; n++; } });
+    var syms = tfSymbols(), set = {}, n = 0, st = tfState();
+    syms.forEach(function (t) { if (st.sel[t.sym]) { set[t.sym] = true; n++; } });
     return (n === 0 || n === syms.length) ? null : set;
   }
-  function tfRerender() { if (activeTab === 'trades') render(); }
-  function tfToggleOpen() { _tf.open = !_tf.open; tfRerender(); }
-  function tfToggle(sym) { if (_tf.sel[sym]) delete _tf.sel[sym]; else _tf.sel[sym] = true; tfRerender(); }
-  function tfAll() { tfSymbols().forEach(function (t) { _tf.sel[t.sym] = true; }); tfRerender(); }
-  function tfClear() { _tf.sel = {}; tfRerender(); }
+  function tfRerender() { if (activeTab === 'trades' || activeTab === 'history') render(); }
+  function tfToggleOpen() { var st = tfState(); st.open = !st.open; tfRerender(); }
+  function tfToggle(sym) { var st = tfState(); if (st.sel[sym]) delete st.sel[sym]; else st.sel[sym] = true; tfRerender(); }
+  function tfAll() { var st = tfState(); tfSymbols().forEach(function (t) { st.sel[t.sym] = true; }); tfRerender(); }
+  function tfClear() { tfState().sel = {}; tfRerender(); }
   document.addEventListener('click', function (e) {
-    if (!_tf.open || !e.target || !e.target.closest) return;
-    if (!e.target.closest('.tsf-wrap')) { _tf.open = false; tfRerender(); }
+    var st = tfState();
+    if (!st.open || !e.target || !e.target.closest) return;
+    if (!e.target.closest('.tsf-wrap')) { st.open = false; tfRerender(); }
   });
-  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && _tf.open) { _tf.open = false; tfRerender(); } });
+  document.addEventListener('keydown', function (e) { var st = tfState(); if (e.key === 'Escape' && st.open) { st.open = false; tfRerender(); } });
 
   function tfBar() {
-    var syms = tfSymbols();
+    var syms = tfSymbols(), st = tfState();
     if (syms.length < 2) return '';
     var set = tfActiveSet(), picked = set ? syms.filter(function (t) { return set[t.sym]; }) : [];
     var label = !set ? 'כל המניות (' + syms.length + ')'
       : (picked.length === 1 ? esc(dispSym(picked[0].sym)) : picked.length + ' מניות נבחרו');
     var html = '<div class="tsf-wrap">' +
-      '<button type="button" class="tsf-btn' + (set ? ' on' : '') + '" aria-haspopup="listbox" aria-expanded="' + _tf.open + '" onclick="NTSignals.tfToggleOpen()">' +
-        '<span class="tsf-ic">🔎</span><span class="tsf-lbl">סנן מניות: ' + label + '</span><span class="tsf-caret">' + (_tf.open ? '▴' : '▾') + '</span></button>';
-    if (_tf.open) {
+      '<button type="button" class="tsf-btn' + (set ? ' on' : '') + '" aria-haspopup="listbox" aria-expanded="' + st.open + '" onclick="NTSignals.tfToggleOpen()">' +
+        '<span class="tsf-ic">🔎</span><span class="tsf-lbl">סנן מניות: ' + label + '</span><span class="tsf-caret">' + (st.open ? '▴' : '▾') + '</span></button>';
+    if (st.open) {
       html += '<div class="tsf-panel" role="listbox" aria-multiselectable="true">' +
         '<div class="tsf-acts"><button type="button" onclick="NTSignals.tfAll()">בחר הכל</button><button type="button" onclick="NTSignals.tfClear()">נקה סינון</button></div>' +
         '<div class="tsf-list">' + syms.map(function (t) {
-          var on = !!_tf.sel[t.sym];
+          var on = !!st.sel[t.sym];
           return '<label class="tsf-item' + (on ? ' on' : '') + '"><input type="checkbox"' + (on ? ' checked' : '') + ' data-s="' + esc(t.sym) + '" onchange="NTSignals.tfToggle(this.getAttribute(\'data-s\'))">' +
             '<span class="tsf-sym">' + esc(dispSym(t.sym)) + '</span><span class="tr-dir ' + t.dir + '">' + (t.dir === 'long' ? '▲ לונג' : '▼ שורט') + '</span></label>';
         }).join('') + '</div></div>';
@@ -1395,8 +1506,8 @@
       var openPnl = 0, haveLive = false;
       gOpen.forEach(function (t) { var p = tradePnl(t, livePrice(t.sym)); if (p.abs != null) { openPnl += p.abs; haveLive = true; } });
       var realized = gClosed.reduce(function (s, t) { return s + tClosedPnl(t); }, 0);
-      var wins = gClosed.filter(function (t) { return tClosedPnl(t) >= 0; }).length;
-      var winRate = gClosed.length ? Math.round(wins / gClosed.length * 100) + '%' : '--';
+      var po = posOutcome(gClosed), wins = po.win;
+      var winRate = po.n ? Math.round(wins / po.n * 100) + '%' : '--';
       html += '<div class="sf-sec-title">' + g.title + '</div>';
       html += '<div class="sf-stats">' +
         statBox('עסקאות פתוחות', gOpen.length) +
@@ -1416,22 +1527,24 @@
 
   function renderHistory() {
     var trades = loadTrades();
-    var closed = trades.filter(function (t) { return t.status === 'closed'; })
-                       .sort(function (a, b) { return (b.closeTs || 0) - (a.closeTs || 0); });
-    if (!closed.length) {
+    var closedAll = trades.filter(function (t) { return t.status === 'closed'; });
+    if (!closedAll.length) {
       return '<div class="sf-empty">אין היסטוריית עסקאות עדיין.<br>עסקאות שתסגור יתועדו כאן למעקב.</div>';
     }
-    var html = '<div class="sf-trades">';
+    var hset = tfActiveSet();
+    var closed = closedAll.filter(function (t) { return !hset || hset[t.sym]; })
+                          .sort(function (a, b) { return (b.closeTs || 0) - (a.closeTs || 0); });
+    var html = (hset || tfSymbols().length > 1 ? '<div class="sf-hist-filter">' + tfBar() + '</div>' : '') + '<div class="sf-trades">';
     T_GROUPS.forEach(function (g) {
       var gc = closed.filter(function (t) { return tGroup(t) === g.k; });
       if (!gc.length) return;
       var realized = gc.reduce(function (s, t) { return s + tClosedPnl(t); }, 0);
-      var wins = gc.filter(function (t) { return tClosedPnl(t) >= 0; }).length;
+      var po = posOutcome(gc);
       html += '<div class="sf-sec-title">' + g.title + '</div>';
       html += '<div class="sf-stats">' +
-        statBox('סה״כ עסקאות', gc.length) +
-        statBox('מנצחות', wins, 'pos') +
-        statBox('מפסידות', gc.length - wins, 'neg') +
+        statBox('סה״כ עסקאות', po.n) +
+        statBox('מנצחות', po.win, 'pos') +
+        statBox('מפסידות', po.lose, 'neg') +
         statBox('רווח/הפסד כולל', fmtM(realized, g.cur, true), realized >= 0 ? 'pos' : 'neg') +
       '</div>';
       html += '<div class="sf-rows-head"><div>מניה</div><div>כניסה</div><div>מחיר סגירה</div><div>סטופ / יעד</div><div>רווח/הפסד</div><div>תאריך</div></div>';
@@ -1620,6 +1733,7 @@
       else { loadAiQuota(); updateAiQuotaUI(); }
     }
     renderHeaderChrome();
+    updateSigBadge();
   }
 
   // Keep the header avatar, user menu, and trial banner in sync with the user/plan.
@@ -3148,6 +3262,11 @@
     startRemChecks();
     syncServerSignals(true); // fetch the server feed as soon as we're logged in
     usPull(true);            // portfolio, favorites and alerts follow the account across devices
+    try { pushSync(!pushOff()).then(function () { try { render(); } catch (e) {} }); } catch (e) {}   // re-register this device for push when permission was already granted
+    try {
+      var qt = new URLSearchParams(location.search).get('tab');
+      if (qt === 'signals') { setTimeout(function () { try { show(); switchTab('signals'); } catch (er) {} }, 400); }
+    } catch (e) {}
     // Watch every 90 s while the tab is VISIBLE: signals from the server + open trades vs live price → exit alerts.
     if (!window.__ntSigBg) {
       window.__ntSigBg = setInterval(function () {
@@ -3187,7 +3306,7 @@
     show: show, hide: hide, setMode: setMode,
     switchTab: switchTab, openTradeModal: openTradeModal, tmCalc: tmCalc, tmFill: tmFill, tmConfirm: tmConfirm, tmClose: tmClose, closeTrade: closeTrade, toggleTradeChart: toggleTradeChart, syncNow: syncNow,
     openEditModal: openEditModal, emMode: emMode, emCalc: emCalc, emFillLive: emFillLive, emConfirm: emConfirm, emClose: emClose,
-    cancelAlert: cancelAlert, tfToggleOpen: tfToggleOpen, tfToggle: tfToggle, tfAll: tfAll, tfClear: tfClear,
+    cancelAlert: cancelAlert, pushEnable: pushEnable, pushDisable: pushDisable, pushTest: pushTest, tfToggleOpen: tfToggleOpen, tfToggle: tfToggle, tfAll: tfAll, tfClear: tfClear,
     riskCalc: riskCalc, toggleDisc: toggleDisc,
     aiSuggest: aiSuggest, aiKey: aiKey, aiPick: aiPick, aiNext: aiNext, aiSugHideLater: aiSugHideLater,
     analyze: analyze, render: render,
