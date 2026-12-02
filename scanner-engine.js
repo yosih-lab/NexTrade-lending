@@ -49,6 +49,11 @@
     stallBodyRatio: 0.3,    // a "stall" candle: red, or a body <= 30% of its range (doji / spinning top)
     lowTouchDepth: 0.06,    // a weekly low up to 6% UNDER the support/SMA30 (or 0.5% over it) in the last 2 candles = a touch
     bounceMaxAbove: 0.07,   // a green bounce candle that closes up to 7% above the support/SMA30 is still an entry (not "ran away")
+    bodySupTol: 0.006,      // candle-body support: closes/opens/lows within +-0.6% belong to one line
+    bodySupMinWeeks: 3,     // ...needs at least 3 different weeks
+    bodySupMinSpan: 6,      // ...spread over at least 6 weeks (a real re-test, not one consolidation)
+    bodySupMaxBelow: 0.08,  // ...and no more than 8% under price
+    solidEntryBufPct: 0.0007, // solid pullback entry = SMA30 + 0.07% (rising back above the average)
     aggrStopBufPct: 0.02,   // AGGRESSIVE option: stop 2% beyond the last weekly candle (low for longs / high for shorts)
     structStopMaxPct: 0.07, // a structure stop (below the previous resistance) is used only if it is within 7% of the entry (else the 6% minimum)
     aggrMaxRiskRatio: 0.8,  // ...offered only when its risk is <= 80% of the main stop's risk
@@ -453,6 +458,33 @@
     var days = (Date.now() - t) / 86400000;
     if (!(days >= 0 && days < 4.5)) return { v: v, partial: false };
     return { v: v * 5 / Math.min(5, Math.floor(days) + 1), partial: true };
+  }
+
+  // SUPPORT FROM CANDLE BODIES: the line a trader draws through weekly closes/opens (plus a wick low) that bunch together
+  // under price, e.g. CRWD: closes/opens at 203.1 on two July weeks + the 204.3 low of a September week = a 203.7 support.
+  // Needs >= bodySupMinWeeks different weeks spread over >= bodySupMinSpan weeks, and must not have been closed through since.
+  function bodySupport(bars, price) {
+    var n = bars.length, from = Math.max(0, n - 1 - CFG.touchLookback), pts = [], best = null;
+    for (var i = from; i < n - 1; i++) {
+      var b = bars[i];
+      pts.push({ w: i, p: b.low }, { w: i, p: Math.max(b.open, b.close) }, { w: i, p: Math.min(b.open, b.close) });
+    }
+    pts.forEach(function (c) {
+      if (c.p > price * 1.003 || c.p < price * (1 - CFG.bodySupMaxBelow)) return;
+      var mem = pts.filter(function (x) { return x.p >= c.p * (1 - CFG.bodySupTol) && x.p <= c.p * (1 + CFG.bodySupTol); });
+      var seen = {}, wk = [];
+      mem.forEach(function (x) { if (!seen[x.w]) { seen[x.w] = 1; wk.push(x.w); } });
+      if (wk.length < CFG.bodySupMinWeeks) return;
+      var first = Math.min.apply(null, wk), last = Math.max.apply(null, wk);
+      if (last - first < CFG.bodySupMinSpan) return;
+      var lo = Infinity, hi = -Infinity;
+      mem.forEach(function (x) { if (x.p < lo) lo = x.p; if (x.p > hi) hi = x.p; });
+      for (var j = last + 1; j < n - 1; j++) { if (bars[j].close < lo * 0.97) return; }
+      var mid = (lo + hi) / 2;
+      if (mid > price) return;
+      if (!best || mid > best.price) best = { price: mid, touches: wk.length, raw: wk.length, lastIdx: last, lo: lo, hi: hi, body: true };
+    });
+    return best;
   }
 
   // The flipped support a trader draws when price rallies up into it from below: the densest cluster (>= 4 weekly
@@ -932,18 +964,27 @@
           res.reasons.push('חסר מחזור מסחר גבוה מהממוצע (' + Math.round(volNow.v / vMA * 100) + '% מ-Vol MA' + (volNow.partial ? ', הערכה לשבוע מלא' : '') + ') — כניסה רק עם מחזור מעל הממוצע');
           res.disq.push('low_entry_volume');
         }
-        // AGGRESSIVE ENTRY: price is touching the support (a strong level, or SMA30) and there is no confirmation candle yet.
-        // The plan entry is then the support itself (entered immediately on the touch, no waiting for a confirming candle).
-        var aggSup = (!(rev && volOk) && nearSup && sup.touches >= CFG.touchSignificant) ? sup : null;
+        // AGGRESSIVE ENTRY: price is touching the support (a strong level, a candle-body support, or SMA30) and there is no
+        // confirmation candle yet. The plan entry is then the support itself (bought immediately on the touch). It is
+        // always BELOW the solid entry (SMA30 + a hair, after a confirming candle / a rise back above the average).
+        var aggSup = (!(rev && volOk) && nearSup && sup.touches >= CFG.touchSignificant && sup.price <= price * 1.003) ? sup : null;
+        var bodySup = !(rev && volOk) ? bodySupport(bars, price) : null;
         var aggSma = (!(rev && volOk) && nearSMAp && price >= sma30) ? { price: sma30 } : null;
-        var aggBase = aggSup && (!aggSma || aggSup.price >= aggSma.price) ? aggSup : (aggSma || aggSup);
+        var aggH = aggSup && (!bodySup || aggSup.price >= bodySup.price) ? aggSup : bodySup;
+        var aggBase = aggH && (!aggSma || aggH.price >= aggSma.price || aggH.body) ? aggH : (aggSma || aggH);
         if (aggBase) {
           var isSmaBase = aggBase === aggSma;
-          res.plan = makePlan('pullback', 'long', aggBase.price, isSmaBase ? 0 : sup.touches, 0, 'await_reversal',
-            { volContracting: !!vol.contracting, volRatio: +vol.ratio.toFixed(2), zoneLo: isSmaBase ? aggBase.price : sup.lo, zoneHi: isSmaBase ? aggBase.price : sup.hi, aggrEntry: true, sma: isSmaBase });
+          res.plan = makePlan('pullback', 'long', aggBase.price, isSmaBase ? 0 : aggBase.touches, 0, 'await_reversal',
+            { volContracting: !!vol.contracting, volRatio: +vol.ratio.toFixed(2), zoneLo: isSmaBase ? aggBase.price : aggBase.lo, zoneHi: isSmaBase ? aggBase.price : aggBase.hi, aggrEntry: true, sma: isSmaBase, body: !!aggBase.body });
           if (aheadPlan(res, res.plan.entry, res.plan.stop)) return res;
-          res.level = aggBase.price; res.levelTouches = isSmaBase ? 0 : sup.touches;
-          res.reasons.push('כניסה אגרסיבית: מיד על ' + (isSmaBase ? 'SMA30 ' : 'התמיכה ') + fmt(res.plan.entry) + ' (בלי נר אישור) | סולידית: להמתין לנר היפוך ירוק ומחזור מעל הממוצע');
+          res.level = aggBase.price; res.levelTouches = isSmaBase ? 0 : aggBase.touches;
+          var solidE = sma30 * (1 + CFG.solidEntryBufPct);
+          if (!isSmaBase && solidE > res.plan.entry * 1.003 && solidE <= price * 1.03) {
+            var stS = buildTrade('long', solidE, solidE, atrVal * CFG.retestStopAtr, levels, peak52 * (1 - CFG.peakTargetHaircut), null);
+            res.plan.solid = { entry: stS.entry, stop: stS.stop, target: stS.target, rr: stS.rr };
+          }
+          res.reasons.push('כניסה אגרסיבית: מיד על ' + (isSmaBase ? 'SMA30 ' : (aggBase.body ? 'תמיכת גופי הנרות (' + aggBase.touches + ' נגיעות) ' : 'התמיכה ')) + fmt(res.plan.entry) + ' (בלי נר אישור)' +
+            (res.plan.solid ? ' | סולידית: ' + fmt(res.plan.solid.entry) + ' אחרי נר אישור / עלייה מעל SMA30' : ' | סולידית: להמתין לנר היפוך ירוק ומחזור מעל הממוצע'));
         }
         if (rev && volOk) {
           if (vMA > 0) res.reasons.push('מחזור מסחר מעל הממוצע (' + Math.round(volNow.v / vMA * 100) + '% מ-Vol MA' + (volNow.partial ? ', הערכה לשבוע מלא' : '') + ')');
@@ -1195,8 +1236,8 @@
       var stopDist = Math.max(atrVal * CFG.retestStopAtr, dir === 'short' ? level * CFG.minStopPct : 0);
       var entryPx = level, goal = null;
       if (kind === 'pullback') {
-        // buy a hair ABOVE the support zone; stop = 0.75 ATR (never < 6%) under that entry; target = prior peak
-        entryPx = level * (1 + CFG.entryBufferPct);
+        // buy a hair ABOVE the support zone (exactly on it for a candle-body support); stop = 0.75 ATR (never < 6%) under that entry; target = prior peak
+        entryPx = level * (1 + (extra && extra.body ? 0 : CFG.entryBufferPct));
         stopDist = atrVal * CFG.retestStopAtr;
         goal = peak52 * (1 - CFG.peakTargetHaircut);
       }
