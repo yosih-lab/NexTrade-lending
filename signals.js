@@ -273,22 +273,31 @@
     }
     return Object.assign({}, loc && typeof loc === 'object' ? loc : {}, srv && typeof srv === 'object' ? srv : {});
   }
-  // Sync runs silently in the background. The status line is shown ONLY for a real, lasting problem:
-  // the session expired, the server is down (503), or several attempts in a row failed.
-  var US_BUILD = '20261203a';
-  var _usSt = { state: 'idle', t: 0, msg: '', fails: 0, hard: false };
+  // Sync runs silently in the background and retries by itself. The status line is shown ONLY for a real, lasting
+  // problem: the session expired, or the server has not answered for 2+ minutes in a row.
+  var US_BUILD = '20261203c';
+  var US_SHOW_AFTER_MS = 120000;
+  var _usSt = { state: 'idle', t: 0, msg: '', fails: 0, since: 0, hard: false };
+  var _usRetry = null, _usShowT = null;
   function usLine() {
     var s = _usSt;
     if (!authToken()) return '<div id="usSyncLine" class="us-sync err" title="גרסה ' + US_BUILD + '">⚠️ לא מחובר לחשבון — הנתונים נשמרים רק במכשיר הזה</div>';
-    if (s.state === 'err' && (s.hard || s.fails >= 3)) {
-      return '<div id="usSyncLine" class="us-sync err" title="גרסה ' + US_BUILD + '" onclick="NTSignals.syncNow()">⚠️ בעיית חיבור לשרת (' + s.msg + ') · הנתונים שמורים במכשיר ויסונכרנו אוטומטית · לחץ לנסות שוב</div>';
+    if (s.state === 'err' && (s.hard || (s.fails >= 2 && Date.now() - s.since >= US_SHOW_AFTER_MS))) {
+      return '<div id="usSyncLine" class="us-sync err" title="גרסה ' + US_BUILD + '" onclick="NTSignals.syncNow()">⚠️ ' + (s.hard ? s.msg : 'בעיית חיבור לשרת (' + s.msg + ') · הנתונים שמורים במכשיר ויסונכרנו אוטומטית') + ' · לחץ לנסות שוב</div>';
     }
     return '<div id="usSyncLine" class="us-sync" hidden></div>';
   }
   function usSetSt(state, msg, hard) {
-    if (state === 'busy' && _usSt.state === 'err') return;   // keep the problem line steady while it retries
-    var fails = state === 'err' ? (_usSt.fails || 0) + 1 : (state === 'ok' ? 0 : (_usSt.fails || 0));
-    _usSt = { state: state, t: Date.now(), msg: msg || '', fails: fails, hard: state === 'err' && !!hard };
+    if (state === 'busy' && _usSt.state === 'err') return;   // keep the problem state steady while it retries
+    var prev = _usSt;
+    if (state === 'err') {
+      _usSt = { state: 'err', t: Date.now(), msg: msg || '', fails: (prev.fails || 0) + 1, since: prev.state === 'err' && prev.since ? prev.since : Date.now(), hard: !!hard };
+      clearTimeout(_usRetry); _usRetry = setTimeout(function () { try { _usPulling = false; usPull(true); } catch (e) {} }, 20000);
+      clearTimeout(_usShowT); _usShowT = setTimeout(function () { var el = document.getElementById('usSyncLine'); if (el) el.outerHTML = usLine(); }, US_SHOW_AFTER_MS + 500);
+    } else {
+      _usSt = { state: state, t: Date.now(), msg: '', fails: state === 'ok' ? 0 : (prev.fails || 0), since: state === 'ok' ? 0 : (prev.since || 0), hard: false };
+      if (state === 'ok') { clearTimeout(_usRetry); clearTimeout(_usShowT); }
+    }
     var el = document.getElementById('usSyncLine');
     if (el) el.outerHTML = usLine();
   }
@@ -305,9 +314,9 @@
   // the service worker answers failed requests with a fake 200 "{}", so success requires the server's {ok:true}
   function usErr(res) {
     if (res.status === 401 || res.status === 403) return 'ההתחברות פגה — התנתק והתחבר מחדש';
-    if (res.status === 503) return 'השרת מושבת או לא זמין כרגע — הנתונים שמורים במכשיר ויסונכרנו כשהשרת יחזור';
-    if (res.status === 0) return 'אין חיבור לשרת (ייתכן שהשרת מושבת) — הנתונים שמורים במכשיר';
-    if (!res.data || !res.data.ok) return res.status > 200 ? 'שגיאת שרת ' + res.status : 'אין חיבור לשרת';
+    if (res.status === 503) return 'השרת לא זמין כרגע, קוד 503';
+    if (res.status === 0) return 'אין תגובה מהשרת';
+    if (!res.data || !res.data.ok) return res.status > 200 ? 'שגיאת שרת, קוד ' + res.status : 'תשובה לא תקינה מהשרת';
     return '';
   }
   function usPush() {
@@ -587,42 +596,52 @@
   }
   function pushEnable() {
     if (!PUSH_OK || _push.busy) return;
-    _push.busy = true; _push.msg = ''; setPushOff(false);
+    _push.busy = true; setPushOff(false);
     Notification.requestPermission().then(function (perm) {
-      if (perm !== 'granted') { _push.msg = 'ההתראות נחסמו בדפדפן — אפשר לאפשר אותן בהגדרות האתר'; return; }
-      return pushSync(true).then(function () { if (!_push.on) _push.msg = 'לא הצלחנו להפעיל התראות כרגע — נסה שוב בעוד רגע'; });
-    }).catch(function () { _push.msg = 'לא הצלחנו להפעיל התראות כרגע'; }).then(function () { _push.busy = false; try { render(); } catch (e) {} });
+      if (perm !== 'granted') { pushToast('ההתראות נחסמו בדפדפן — אפשר לאפשר אותן בהגדרות האתר'); return; }
+      return pushSync(true).then(function () { pushToast(_push.on ? '🔔 התראות פוש הופעלו' : 'לא הצלחנו להפעיל התראות כרגע — נסה שוב בעוד רגע'); });
+    }).catch(function () { pushToast('לא הצלחנו להפעיל התראות כרגע'); }).then(function () { _push.busy = false; try { render(); } catch (e) {} });
   }
   function pushDisable() {
     if (!PUSH_OK) return;
-    setPushOff(true);
+    setPushOff(true); _push.menu = false;
     pushRegistration().then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (sub) {
       if (!sub) return;
       var ep = sub.endpoint;
       return sub.unsubscribe().then(function () { return pushApi('/api/push/unsubscribe', 'POST', { endpoint: ep }); });
     }).catch(function () {}).then(function () { _push.on = false; try { render(); } catch (e) {} });
   }
+  // tiny toast for push feedback (no permanent banner)
+  function pushToast(msg) {
+    var el = document.getElementById('ntPushToast');
+    if (!el) { el = document.createElement('div'); el.id = 'ntPushToast'; document.body.appendChild(el); }
+    el.textContent = msg; el.className = 'show';
+    clearTimeout(pushToast._t); pushToast._t = setTimeout(function () { el.className = ''; }, 3500);
+  }
   function pushTest() {
+    _push.menu = false;
     pushApi('/api/push/test', 'POST').then(function (r) {
-      _push.msg = r.data && r.data.ok ? 'נשלחה הודעת בדיקה' : ((r.data && r.data.error) || 'השליחה נכשלה');
+      pushToast(r.data && r.data.ok ? '🔔 נשלחה הודעת בדיקה לטלפון' : ((r.data && r.data.error) || 'השליחה נכשלה'));
       try { render(); } catch (e) {}
-      setTimeout(function () { _push.msg = ''; try { render(); } catch (e) {} }, 6000);
-    }).catch(function () {});
+    }).catch(function () { pushToast('השליחה נכשלה'); });
   }
-  function pushBanner() {
-    var iosWeb = /iphone|ipad|ipod/i.test(navigator.userAgent || '') && !(window.navigator.standalone || (window.matchMedia && matchMedia('(display-mode: standalone)').matches));
-    if (!authToken()) return '';
-    if (!PUSH_OK) {
-      return iosWeb ? '<div class="sf-push"><span>📲 לקבלת התראות פוש באייפון: הוסף את NexTrade למסך הבית (שיתוף ← "הוסף למסך הבית") ופתח משם</span></div>' : '';
+  // One small bell in the signals toolbar: grey = off (tap to turn on), green = on (tap for test / turn off).
+  function pushBell() {
+    if (!authToken() || !PUSH_OK) return '';
+    var on = _push.on && Notification.permission === 'granted', denied = Notification.permission === 'denied';
+    var html = '<span class="sf-bell-wrap"><button type="button" class="sf-bell' + (on ? ' on' : '') + (denied ? ' denied' : '') + '"' +
+      ' title="' + (on ? 'התראות פוש לטלפון פעילות' : (denied ? 'ההתראות חסומות בהגדרות הדפדפן' : 'הפעל התראות פוש לטלפון על איתותי כניסה')) + '"' +
+      (_push.busy ? ' disabled' : '') + ' onclick="NTSignals.pushBellClick()">' + (on ? '🔔' : '🔕') + '</button>';
+    if (on && _push.menu) {
+      html += '<span class="sf-bell-menu"><button type="button" onclick="NTSignals.pushTest()">שלח בדיקה</button><button type="button" onclick="NTSignals.pushDisable()">כבה התראות</button></span>';
     }
-    if (Notification.permission === 'denied') return '';
-    if (_push.on && Notification.permission === 'granted') {
-      return '<div class="sf-push on"><span>🔔 התראות פוש פעילות — תקבל הודעה לטלפון על כל איתות כניסה חדש ' + esc(_push.msg) + '</span><button type="button" onclick="NTSignals.pushTest()">בדיקה</button><button type="button" onclick="NTSignals.pushDisable()">כבה</button></div>';
-    }
-    return '<div class="sf-push"><span>🔔 רוצה הודעה לטלפון על כל איתות כניסה? ' + esc(_push.msg) + '</span>' +
-      '<button type="button" onclick="NTSignals.pushEnable()"' + (_push.busy ? ' disabled' : '') + '>הפעל התראות</button></div>';
+    return html + '</span>';
   }
-  if ('serviceWorker' in navigator) {
+  function pushBellClick() {
+    if (Notification.permission === 'denied') { pushToast('ההתראות חסומות — אפשר לאפשר אותן בהגדרות האתר בדפדפן'); return; }
+    if (_push.on && Notification.permission === 'granted') { _push.menu = !_push.menu; try { render(); } catch (e) {} return; }
+    pushEnable();
+  }  if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', function (e) {
       if (e.data && e.data.type === 'nt-open-signals') { try { show(); switchTab('signals'); } catch (er) {} }
     });
@@ -1361,14 +1380,14 @@
       '<div class="sf-viewtog">' +
         '<button class="' + (viewMode === 'list' ? 'active' : '') + '" title="רשימה" onclick="NTSignals.setView(\'list\')">☰</button>' +
         '<button class="' + (viewMode === 'cards' ? 'active' : '') + '" title="כרטיסים" onclick="NTSignals.setView(\'cards\')">▦</button>' +
-      '</div>' +
+      '</div>' + pushBell() +
     '</div>';
 
     var riskBanner = '<button class="rk-banner" onclick="NTSignals.switchTab(\'risk\')">' +
       '<span class="rk-banner-ic">🛡️</span>' +
       '<span class="rk-banner-txt"><b>לפני שנכנסים לעסקה - נהל סיכונים</b><small>כלל ה-1%, סטופ לוס ויחס סיכוי/סיכון · לחץ לקריאה</small></span>' +
       '<span class="rk-banner-go">←</span></button>';
-    return trialStripHtml() + earnBannerHtml() + riskBanner + pushBanner() + usLine() + live + toolbar + '<div id="sigDyn">' + renderSigDyn() + '</div>';
+    return trialStripHtml() + earnBannerHtml() + riskBanner + usLine() + live + toolbar + '<div id="sigDyn">' + renderSigDyn() + '</div>';
   }
 
   // TASE stocks are quoted in agorot by Yahoo: show/compute everything in shekels (÷100).
@@ -3308,7 +3327,7 @@
     show: show, hide: hide, setMode: setMode,
     switchTab: switchTab, openTradeModal: openTradeModal, tmCalc: tmCalc, tmFill: tmFill, tmConfirm: tmConfirm, tmClose: tmClose, closeTrade: closeTrade, toggleTradeChart: toggleTradeChart, syncNow: syncNow,
     openEditModal: openEditModal, emMode: emMode, emCalc: emCalc, emFillLive: emFillLive, emConfirm: emConfirm, emClose: emClose,
-    cancelAlert: cancelAlert, pushEnable: pushEnable, pushDisable: pushDisable, pushTest: pushTest, tfToggleOpen: tfToggleOpen, tfToggle: tfToggle, tfAll: tfAll, tfClear: tfClear,
+    cancelAlert: cancelAlert, pushBellClick: pushBellClick, pushEnable: pushEnable, pushDisable: pushDisable, pushTest: pushTest, tfToggleOpen: tfToggleOpen, tfToggle: tfToggle, tfAll: tfAll, tfClear: tfClear,
     riskCalc: riskCalc, toggleDisc: toggleDisc,
     aiSuggest: aiSuggest, aiKey: aiKey, aiPick: aiPick, aiNext: aiNext, aiSugHideLater: aiSugHideLater,
     analyze: analyze, render: render,

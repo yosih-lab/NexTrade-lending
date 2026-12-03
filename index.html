@@ -2700,13 +2700,16 @@
     .sf-tab-badge[hidden] { display:none; }
     .sf-tab-badge.pop { animation:sfbadgepop .5s ease; }
     @keyframes sfbadgepop { 0% { transform:scale(.4); } 60% { transform:scale(1.35); } 100% { transform:scale(1); } }
-    .sf-push { display:flex; align-items:center; gap:.7rem; max-width:1000px; margin:0 auto .7rem; padding:.55rem .9rem; border:1px solid rgba(245,166,35,.45); border-radius:12px;
-      background:linear-gradient(135deg,rgba(245,166,35,.14),rgba(245,166,35,.04)); font-size:.8rem; font-weight:700; color:var(--text); }
-    .sf-push span { flex:1; }
-    .sf-push button { border:0; border-radius:8px; padding:.4rem .9rem; font-weight:800; font-family:Heebo,sans-serif; cursor:pointer; background:linear-gradient(135deg,#f5a623,#ffd27a); color:#1a1a1a; }
-    .sf-push.on { border-color:rgba(38,166,154,.5); background:linear-gradient(135deg,rgba(38,166,154,.14),rgba(38,166,154,.04)); }
-    .sf-push.on button { background:transparent; color:var(--text-muted); border:1px solid var(--border); font-weight:700; }
-    .sf-body { flex:1; overflow-y:auto; overflow-x:hidden; padding:1rem; }
+    .sf-bell-wrap { position:relative; display:inline-flex; }
+    .sf-bell { width:38px; height:38px; border-radius:10px; border:1px solid var(--border); background:var(--surface2); cursor:pointer; font-size:1rem; line-height:1; color:var(--text-muted); }
+    .sf-bell:hover { border-color:var(--accent); }
+    .sf-bell.on { border-color:rgba(38,166,154,.65); background:rgba(38,166,154,.16); color:#fff; }
+    .sf-bell.denied { opacity:.45; }
+    .sf-bell-menu { position:absolute; top:calc(100% + 4px); inset-inline-end:0; z-index:40; display:flex; flex-direction:column; gap:2px; min-width:140px; padding:.3rem; border-radius:10px; background:#131722; border:1px solid var(--border); box-shadow:0 12px 32px rgba(0,0,0,.55); }
+    .sf-bell-menu button { text-align:start; padding:.45rem .6rem; border:0; border-radius:7px; background:transparent; color:var(--text); font-family:Heebo,sans-serif; font-size:.82rem; font-weight:700; cursor:pointer; }
+    .sf-bell-menu button:hover { background:var(--surface2); }
+    #ntPushToast { position:fixed; left:50%; bottom:72px; transform:translate(-50%,16px); opacity:0; pointer-events:none; z-index:100000; max-width:88vw; padding:.55rem 1rem; border-radius:12px; background:#1b2030; border:1px solid var(--border); color:#fff; font-size:.82rem; font-weight:700; transition:opacity .2s, transform .2s; }
+    #ntPushToast.show { opacity:1; transform:translate(-50%,0); }    .sf-body { flex:1; overflow-y:auto; overflow-x:hidden; padding:1rem; }
     /* ---- risk management tab / banner / disclaimer ---- */
     .sf-tab-risk { background:linear-gradient(135deg,#f5a623,#ffd27a); -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent; color:transparent; animation:rkglow 2.4s ease-in-out infinite; }
     @keyframes rkglow { 0%,100% { filter:drop-shadow(0 0 0 rgba(245,166,35,0)); } 50% { filter:drop-shadow(0 0 6px rgba(245,166,35,.8)); } }
@@ -3942,7 +3945,7 @@
 <script src="stockpanel.js?v=20261122a"></script>
 <script src="drawing.js?v=20261019b"></script>
 <script src="features.js?v=20261018j"></script>
-<script src="signals.js?v=20261203b"></script>
+<script src="signals.js?v=20261203d"></script>
 <script src="plan-overlay.js?v=20261030c"></script>
 
 <!-- CHART SETTINGS MODAL (opened from the right-click "Settings..." menu item) -->
