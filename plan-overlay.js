@@ -160,6 +160,16 @@
     if (yE == null || yS == null || yT == null) return;
     var lvl = sig.plan && sig.plan.level != null ? sig.plan.level : sig.entry;
     var yL = sr.priceToCoordinate(lvl);
+    // broken supply zone (buyers/sellers zone): a translucent band across the chart from the line to the zone top
+    if (sig.plan && sig.plan.supplyZone && sig.plan.zoneLo != null && sig.plan.zoneHi != null) {
+      var yZ1 = sr.priceToCoordinate(sig.plan.zoneLo), yZ2 = sr.priceToCoordinate(sig.plan.zoneHi);
+      if (yZ1 != null && yZ2 != null) {
+        ctx.fillStyle = 'rgba(38,166,154,.16)';
+        ctx.fillRect(0, Math.min(yZ1, yZ2), W, Math.abs(yZ1 - yZ2));
+        ctx.strokeStyle = 'rgba(38,166,154,.5)'; ctx.lineWidth = 1; ctx.setLineDash([]);
+        ctx.strokeRect(0.5, Math.min(yZ1, yZ2), W - 1, Math.abs(yZ1 - yZ2));
+      }
+    }
     var yP = sig.price != null ? sr.priceToCoordinate(sig.price) : null;
     var live = !sig.planOnly && sig.scanStatus === 'entry';
     var isShort = sig.dir === 'short';

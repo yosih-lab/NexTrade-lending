@@ -49,6 +49,13 @@
     stallBodyRatio: 0.3,    // a "stall" candle: red, or a body <= 30% of its range (doji / spinning top)
     lowTouchDepth: 0.06,    // a weekly low up to 6% UNDER the support/SMA30 (or 0.5% over it) in the last 2 candles = a touch
     bounceMaxAbove: 0.07,   // a green bounce candle that closes up to 7% above the support/SMA30 is still an entry (not "ran away")
+    zoneBodyTol: 0.007,     // BROKEN SUPPLY ZONE: weekly opens/closes within +-0.7% belong to one resistance line
+    zoneMinWeeks: 4,        // ...touched by at least 4 different weeks
+    zoneMaxAbove: 0.12,     // ...and price is at most 12% above it
+    zoneHighTol: 0.008,     // wick highs within +-0.8% form the top of the zone
+    zoneEntryBufPct: 0.0025,// entry = a hair (0.25%) above the TOP of the broken zone
+    zoneMaxAboveEntry: 0.04,// the zone plan is shown only while price is within 4% above that entry
+    peakLookback: 26,       // target of a zone breakout = the highest weekly high of the last 26 weeks
     bodySupTol: 0.006,      // candle-body support: closes/opens/lows within +-0.6% belong to one line
     bodySupMinWeeks: 3,     // ...needs at least 3 different weeks
     bodySupMinSpan: 6,      // ...spread over at least 6 weeks (a real re-test, not one consolidation)
@@ -505,6 +512,48 @@
     return best;
   }
 
+  // BROKEN SUPPLY ZONE (what a trader draws as a "buyers/sellers zone"): the resistance line runs through the candle
+  // BODIES (opens/closes of >= 4 weeks within +-0.7%) and its top is where the wicks of those failed attempts stop
+  // (densest cluster of weekly highs). Once price has closed above it for >= holdCandles-1 weeks (the forming week is
+  // the 5th candle) the whole zone is demand and the entry is a hair above its TOP.
+  // ELAL: bodies 19.50-19.64 -> line 19.54, failed wicks 19.81 / 19.95 / 19.99 -> top 19.97, entry 20.02.
+  function brokenSupplyZone(bars, price) {
+    var n = bars.length, from = Math.max(0, n - 1 - CFG.touchLookback), edges = [], best = null, i;
+    for (i = from; i < n - 1; i++) { edges.push({ w: i, p: bars[i].open }, { w: i, p: bars[i].close }); }
+    edges.forEach(function (c) {
+      var lo = c.p * (1 - CFG.zoneBodyTol), hi = c.p * (1 + CFG.zoneBodyTol);
+      var mem = edges.filter(function (x) { return x.p >= lo && x.p <= hi; });
+      var seen = {}, wk = [];
+      mem.forEach(function (x) { if (!seen[x.w]) { seen[x.w] = 1; wk.push(x.w); } });
+      if (wk.length < CFG.zoneMinWeeks) return;
+      wk.sort(function (a, b) { return a - b; });
+      var first = wk[0], last = wk[wk.length - 1];
+      var L = mem.reduce(function (s, x) { return s + x.p; }, 0) / mem.length, band = L * (1 + CFG.zoneBodyTol);
+      if (!(price > L * 1.005) || price > L * (1 + CFG.zoneMaxAbove)) return;
+      var held = 0;
+      for (i = n - 2; i >= 0 && bars[i].close > band; i--) held++;
+      if (held < CFG.holdCandles - 1 || held > CFG.freshBreakoutMax) return;
+      var breakIdx = n - 1 - held;
+      if (last > breakIdx || breakIdx - last > 1 || breakIdx - first > 14) return;
+      for (i = breakIdx; i < n; i++) { if (bars[i].low < L * 0.985) return; }   // price fell back under the zone
+      var hs = [];
+      for (i = first; i < breakIdx; i++) { if (bars[i].high >= L * 0.995 && bars[i].high <= L * 1.04) hs.push(bars[i].high); }
+      if (hs.length < 2) return;
+      var bestC = null;
+      hs.forEach(function (h) {
+        var inW = hs.filter(function (x) { return x >= h * (1 - CFG.zoneHighTol) && x <= h * (1 + CFG.zoneHighTol); });
+        if (!bestC || inW.length > bestC.arr.length || (inW.length === bestC.arr.length && h < bestC.h)) bestC = { h: h, arr: inW };
+      });
+      var top2 = bestC.arr.slice().sort(function (a, b) { return b - a; }).slice(0, 2);
+      var T = top2.reduce(function (s, x) { return s + x; }, 0) / top2.length;
+      if (!(T > L)) return;
+      if (!best || wk.length > best.touches || (wk.length === best.touches && price - L < price - best.price)) {
+        best = { price: L, top: T, touches: wk.length, held: held, breakIdx: breakIdx, first: first, last: last };
+      }
+    });
+    return best;
+  }
+
   // Touches of a support zone as a trader counts them: how many separate times in the last 52 weeks price came
   // back DOWN to the zone and reacted from it. A weekly low inside [zone low - 0.3 ATR, zone top + 0.5%] is a touch;
   // the next touch only counts after price has bounced at least 0.4 ATR above the zone (several weeks sitting on
@@ -862,6 +911,34 @@
       // "active entry" signal turns into the plan that is actually in progress.
       if (meta.prior && meta.prior.dir === 'long' && meta.prior.entry != null && meta.prior.stop != null) {
         if (aheadPlan(res, meta.prior.entry, meta.prior.stop)) return res;
+      }
+
+      // (A0) BROKEN SUPPLY ZONE: resistance drawn through candle bodies, already broken for 4+ weeks (the forming week
+      // is the 5th). Entry is a hair above the TOP of the zone, target = the last weekly peak. It takes precedence over
+      // a lower swing level that happens to sit further below price.
+      var zn = brokenSupplyZone(bars, price);
+      if (zn && price > zn.top * (1 + CFG.zoneEntryBufPct) * (1 + CFG.zoneMaxAboveEntry)) zn = null;   // too far above the entry: not actionable (existing logic applies)
+      if (zn) {
+        var entryZ = zn.top * (1 + CFG.zoneEntryBufPct);
+        var znExtra = { entryPx: entryZ, peakGoal: true, supplyZone: true, zoneLo: zn.price, zoneHi: zn.top };
+        res.direction = 'long'; res.setup = 'breakout_retest';
+        res.level = zn.price; res.levelTouches = zn.touches;
+        res.reasons.push('התנגדות ' + fmt(zn.price) + ' (' + zn.touches + ' נגיעות בגופי נרות) נפרצה — ' + zn.held + ' נרות שבועיים מעליה, והנר הנוכחי הוא החמישי');
+        res.reasons.push('אזור קונים/מוכרים ' + fmt(zn.price) + '–' + fmt(zn.top) + ' הפך לתמיכה; כניסה מעט מעל פסגת האזור: ' + fmt(entryZ));
+        var pkZ = lastPeakAbove(entryZ);
+        if (pkZ) res.reasons.push('יעד: השיא השבועי האחרון ' + fmt(pkZ));
+        if (price <= entryZ * (1 + CFG.atStop)) {
+          res.plan = makePlan('breakout', 'long', zn.price, zn.touches, zn.held, 'entry', znExtra);
+          var rz = finalizeEntry(res, 'long', entryZ, entryZ, atrVal * CFG.retestStopAtr, price);
+          if (rz.entry != null) aheadPlan(rz, rz.entry, rz.stop);
+          return rz;
+        }
+        res.status = 'watch';
+        res.disq.push('zone_wait');
+        res.plan = makePlan('breakout', 'long', zn.price, zn.touches, zn.held, 'await_retest', znExtra);
+        if (aheadPlan(res, res.plan.entry, res.plan.stop)) return res;
+        res.reasons.push('המחיר ' + fmt(price) + ' גבוה מרמת הכניסה — להמתין לחזרה לאזור (' + fmt(entryZ) + ')');
+        return finalizeWatch(res, entryZ, price);
       }
 
       // (A) Breakout + 5-candle hold + retest of a flipped resistance. Only for a FRESH breakout: once a
@@ -1230,11 +1307,18 @@
       finalizeWatch(r, L, price);
       return true;
     }
-    // "Plan" = the level-based trade the user must WAIT for: break -> 5 closes beyond -> retest -> entry.
+    // the highest weekly high of the last peakLookback weeks, when it lies clearly above e (target of a zone breakout)
+    function lastPeakAbove(e) {
+      var m = 0;
+      for (var pi2 = Math.max(0, n - CFG.peakLookback); pi2 < n; pi2++) { if (bars[pi2].high > m) m = bars[pi2].high; }
+      return m > e * 1.02 ? m : null;
+    }
+    // "Plan" signal: the level-based trade the user must WAIT for: break -> 5 closes beyond -> retest -> entry.
     // Carries the progress so the app can show a stepper, chart overlay and stage alerts.
     function makePlan(kind, dir, level, touches, closes, stage, extra) {
       var stopDist = Math.max(atrVal * CFG.retestStopAtr, dir === 'short' ? level * CFG.minStopPct : 0);
-      var entryPx = level, goal = null;
+      var entryPx = (extra && extra.entryPx) ? extra.entryPx : level, goal = null;
+      if (extra && extra.peakGoal) goal = lastPeakAbove(entryPx);
       if (kind === 'pullback') {
         // buy a hair ABOVE the support zone (exactly on it for a candle-body support); stop = 0.75 ATR (never < 6%) under that entry; target = prior peak
         entryPx = level * (1 + (extra && extra.body ? 0 : CFG.entryBufferPct));
@@ -1329,6 +1413,7 @@
       }
       var ranAway = Math.abs(px - entry) / entry > CFG.ranAwayPct;
       var goal = (dir === 'long' && r.setup === 'pullback') ? peak52 * (1 - CFG.peakTargetHaircut) : null;
+      if (dir === 'long' && r.plan && r.plan.supplyZone) goal = lastPeakAbove(entry);
       var t = buildTrade(dir, entry, stopRef, a, levels, goal, dir === 'short' ? shortStructStop : (r.setup === 'breakout_retest' ? prevLevelBelow(entry) : null), dir === 'short' && pump.pumped);
       r.entry = t.entry; r.stop = t.stop; r.target = t.target; r.rr = t.rr;
       if (t.targetTouches != null) r.reasons.push('יעד: רמת ' + (dir === 'long' ? 'התנגדות' : 'תמיכה') + ' חזקה ב-' + fmt(t.target) + ' (' + t.targetTouches + ' נגיעות)');

@@ -1676,7 +1676,7 @@
     /* Mobile drill-down back button (desktop hidden) */
     #mobileBackBtn { display:none; }
     /* Mobile symbol switcher + sheet (desktop hidden) */
-    #mSymSwitch, #mSymSheet { display:none; }
+    #mSymSwitch, #mSymSheet, #mTfPop { display:none; }
     /* Mobile home header bits (desktop hidden) */
     #mHomeLogo, #mHomeSearch { display:none; }
     /* Mobile home menu + avatar + profile + favorites (desktop hidden) */
@@ -2300,9 +2300,8 @@
       body.m-chart .sidebar { display:none !important; }
       body.m-chart .topbar { display:none !important; }
       body.m-chart .icon-toolbar { display:none !important; }
-      body.m-chart #mobileTfBar { top:0 !important; }
       body.m-chart .layout {
-        top:36px !important; right:0 !important; left:0 !important;
+        top:0 !important; right:0 !important; left:0 !important;
         bottom:109px !important; /* 56 draw bar + 53 switcher */
       }
 
@@ -2340,22 +2339,35 @@
         font-size:1.4rem; font-weight:800; line-height:1; cursor:pointer;
         display:flex; align-items:center; justify-content:center; padding:0;
       }
+      /* symbol (far LEFT, opens the watchlist sheet) and the timeframe picker to the RIGHT of it */
+      body.m-chart #mSymSwitch .m-sym-symbtn {
+        display:flex; align-items:center; gap:.5rem; flex-shrink:0; height:42px; padding:0 .8rem 0 .6rem;
+        background:var(--surface2); border:1px solid var(--border); border-radius:12px; color:#fff; cursor:pointer; font-family:inherit;
+      }
       body.m-chart #mSymSwitch .m-sym-ico {
-        width:34px; height:34px; border-radius:50%; flex-shrink:0;
-        background:var(--surface2); display:inline-block;
-        background-size:cover; background-position:center; cursor:pointer;
+        width:28px; height:28px; border-radius:50%; flex-shrink:0;
+        background:var(--surface); display:inline-block;
+        background-size:cover; background-position:center;
       }
-      body.m-chart #mSymSwitch .m-sym-mid { display:flex; align-items:baseline; gap:.5rem; flex:1; min-width:0; cursor:pointer; }
-      body.m-chart #mSymSwitch .m-sym-txt { font-size:1.35rem; font-weight:900; color:#fff; letter-spacing:.4px; }
+      body.m-chart #mSymSwitch .m-sym-txt { font-size:1.3rem; font-weight:900; color:#fff; letter-spacing:.4px; }
       body.m-chart #mSymSwitch .m-sym-tf {
-        font-size:.78rem; font-weight:800; color:#fff;
-        background:var(--accent); border-radius:6px; padding:.12rem .5rem;
+        display:flex; align-items:center; gap:.35rem; flex-shrink:0; height:42px; padding:0 .75rem;
+        font-size:.95rem; font-weight:900; color:#fff; cursor:pointer; font-family:inherit;
+        background:var(--accent); border:none; border-radius:12px;
       }
-      body.m-chart #mSymSwitch .m-sym-caret {
-        width:40px; height:40px; flex-shrink:0; border:none; cursor:pointer;
-        background:transparent; color:var(--accent); font-size:1.5rem; line-height:1;
-        display:flex; align-items:center; justify-content:center;
+      body.m-chart #mSymSwitch .m-sym-tf i { font-style:normal; font-size:.7rem; opacity:.85; }
+      /* timeframe options pop above the bar */
+      body.m-chart #mTfPop {
+        display:none; position:fixed; left:70px; bottom:116px; z-index:999;
+        grid-template-columns:repeat(2,minmax(96px,1fr)); gap:6px; padding:8px;
+        background:#131722; border:1px solid var(--border); border-radius:14px; box-shadow:0 14px 40px rgba(0,0,0,.65);
       }
+      body.m-chart #mTfPop.open { display:grid; }
+      body.m-chart #mTfPop .m-tf-opt {
+        padding:.6rem .5rem; border-radius:10px; border:1px solid var(--border); background:var(--surface2);
+        color:var(--text); font-size:.9rem; font-weight:800; cursor:pointer; font-family:inherit;
+      }
+      body.m-chart #mTfPop .m-tf-opt.active { background:var(--accent); border-color:var(--accent); color:#fff; }
 
       /* The scrollable watchlist sheet that opens above the switcher */
       body.m-chart #mSymSheet {
@@ -3516,28 +3528,27 @@
       </div>
     </div>
   </header>
-  <!-- Mobile-only timeframe strip (shown below topbar, hidden on desktop) -->
-  <div id="mobileTfBar">
-    <button class="tf-btn" id="mtf-1H" onclick="setTimeframe('1H',this)">1H</button>
-    <button class="tf-btn" id="mtf-4H" onclick="setTimeframe('4H',this)">4H</button>
-    <button class="tf-btn" id="mtf-8H" onclick="setTimeframe('8H',this)">8H</button>
-    <span class="tf-sep"></span>
-    <button class="tf-btn active" id="mtf-1D" onclick="setTimeframe('1D',this)">1D</button>
-    <button class="tf-btn" id="mtf-1W" onclick="setTimeframe('1W',this)">1W</button>
-    <button class="tf-btn" id="mtf-1M" onclick="setTimeframe('1M',this)">1M</button>
-    <span class="tf-sep"></span>
-    <button class="tf-btn" id="mtf-1Q" onclick="setTimeframe('1Q',this)">1Q</button>
-    <button class="tf-btn" id="mtf-6M" onclick="setTimeframe('6M',this)">6M</button>
-  </div>
-  <!-- Mobile-only bottom SYMBOL SWITCHER (chart screen) — scroll the watchlist to flip charts -->
+  <!-- Mobile timeframe strip removed: the timeframe is now picked from the bottom bar (see #mSymSwitch) -->
+
+  <!-- Mobile-only bottom bar (chart screen): back · timeframe picker · symbol (opens the watchlist) -->
   <div id="mSymSwitch">
     <button class="m-sym-back" onclick="mobileBackToList()" title="חזרה לרשימה" aria-label="חזרה לרשימה">‹</button>
-    <span class="m-sym-ico" id="mSymSwitchIco" onclick="toggleMSymSheet()"></span>
-    <div class="m-sym-mid" onclick="toggleMSymSheet()">
+    <div style="flex:1"></div>
+    <button class="m-sym-tf" id="mSymSwitchTfBtn" onclick="toggleMTfPop(event)" aria-label="בחר טווח זמן" aria-haspopup="listbox"><span id="mSymSwitchTf"></span><i>▾</i></button>
+    <button class="m-sym-symbtn" onclick="toggleMSymSheet()" aria-label="פתח רשימת מעקב">
+      <span class="m-sym-ico" id="mSymSwitchIco"></span>
       <span class="m-sym-txt" id="mSymSwitchSym">—</span>
-      <span class="m-sym-tf" id="mSymSwitchTf"></span>
-    </div>
-    <button class="m-sym-caret" id="mSymCaret" onclick="toggleMSymSheet()" aria-label="פתח רשימת מניות">▴</button>
+    </button>
+  </div>
+  <div id="mTfPop" role="listbox">
+    <button type="button" class="m-tf-opt" data-tf="1H" onclick="pickMTf('1H',this)">1H</button>
+    <button type="button" class="m-tf-opt" data-tf="4H" onclick="pickMTf('4H',this)">4H</button>
+    <button type="button" class="m-tf-opt" data-tf="8H" onclick="pickMTf('8H',this)">8H</button>
+    <button type="button" class="m-tf-opt" data-tf="1D" onclick="pickMTf('1D',this)">יומי</button>
+    <button type="button" class="m-tf-opt" data-tf="1W" onclick="pickMTf('1W',this)">שבועי</button>
+    <button type="button" class="m-tf-opt" data-tf="1M" onclick="pickMTf('1M',this)">חודשי</button>
+    <button type="button" class="m-tf-opt" data-tf="1Q" onclick="pickMTf('1Q',this)">רבעוני</button>
+    <button type="button" class="m-tf-opt" data-tf="6M" onclick="pickMTf('6M',this)">חצי שנתי</button>
   </div>
   <div id="mSymSheet">
     <div class="m-sym-sheet-hdr">
@@ -3939,14 +3950,14 @@
 </div>
 
 <script src="scanner-symbols.js?v=20261024a"></script>
-<script src="scanner-engine.js?v=20261203b"></script>
+<script src="scanner-engine.js?v=20261204a"></script>
 <script src="plan.js?v=20261019g"></script>
-<script src="main.js?v=20261123b"></script>
+<script src="main.js?v=20261204a"></script>
 <script src="stockpanel.js?v=20261122a"></script>
 <script src="drawing.js?v=20261019b"></script>
 <script src="features.js?v=20261018j"></script>
-<script src="signals.js?v=20261203d"></script>
-<script src="plan-overlay.js?v=20261030c"></script>
+<script src="signals.js?v=20261204a"></script>
+<script src="plan-overlay.js?v=20261204a"></script>
 
 <!-- CHART SETTINGS MODAL (opened from the right-click "Settings..." menu item) -->
 <div id="chartSettingsOverlay" onclick="if(event.target===this) closeChartSettings()">

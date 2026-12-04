@@ -3827,12 +3827,36 @@ function updateMSymSwitch() {
   var icoEl = document.getElementById('mSymSwitchIco');
   if (symEl) symEl.textContent = (currentSymbol || '—').replace('.TA', '');
   if (tfEl)  tfEl.textContent  = _tfLabels[currentTF] || currentTF;
+  document.querySelectorAll('#mTfPop .m-tf-opt').forEach(function(b) { b.classList.toggle('active', b.getAttribute('data-tf') === currentTF); });
   if (icoEl) {
     var logo = (typeof getStockLogo === 'function') ? getStockLogo(currentSymbol) : null;
     if (logo) { icoEl.style.backgroundImage = 'url(' + logo + ')'; }
     else { icoEl.style.backgroundImage = 'none'; }
   }
 }
+
+// Timeframe picker (bottom bar): the old top strip was removed to give the chart the full height.
+function closeMTfPop() {
+  var pop = document.getElementById('mTfPop');
+  if (pop) pop.classList.remove('open');
+}
+function toggleMTfPop(e) {
+  if (e) e.stopPropagation();
+  var pop = document.getElementById('mTfPop');
+  if (!pop) return;
+  closeMSymSheet();
+  var open = pop.classList.toggle('open');
+  if (open) updateMSymSwitch();
+}
+function pickMTf(tf, btn) {
+  closeMTfPop();
+  setTimeframe(tf, btn);
+}
+document.addEventListener('click', function(e) {
+  var pop = document.getElementById('mTfPop');
+  if (!pop || !pop.classList.contains('open')) return;
+  if (e.target && e.target.closest && !e.target.closest('#mTfPop') && !e.target.closest('#mSymSwitchTfBtn')) closeMTfPop();
+});
 
 function renderMSymList() {
   var list = document.getElementById('mSymSheetList');
@@ -3862,10 +3886,9 @@ function renderMSymList() {
 
 function toggleMSymSheet() {
   var sheet = document.getElementById('mSymSheet');
-  var caret = document.getElementById('mSymCaret');
   if (!sheet) return;
+  closeMTfPop();
   var open = sheet.classList.toggle('open');
-  if (caret) caret.textContent = open ? '▴' : '▾';
   if (open) {
     renderMSymList();
     // scroll active row into view
@@ -3877,9 +3900,7 @@ function toggleMSymSheet() {
 function closeMSymSheet(e) {
   if (e) e.stopPropagation();
   var sheet = document.getElementById('mSymSheet');
-  var caret = document.getElementById('mSymCaret');
   if (sheet) sheet.classList.remove('open');
-  if (caret) caret.textContent = '▾';
 }
 
 function selectSymbolFromSheet(sym) {
@@ -3918,6 +3939,8 @@ function initMSymSwitchGestures() {
 }
 
 window.updateMSymSwitch = updateMSymSwitch;
+window.toggleMTfPop = toggleMTfPop;
+window.pickMTf = pickMTf;
 window.toggleMSymSheet = toggleMSymSheet;
 window.closeMSymSheet = closeMSymSheet;
 window.selectSymbolFromSheet = selectSymbolFromSheet;

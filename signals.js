@@ -868,6 +868,9 @@
         (pw.stall
           ? 'זוהתה עצירה (' + kindHe[pw.stall.kind] + ' · ' + pw.stall.time + ') — ממתינים לשבוע אישור נוסף בלי שיא חדש מעל ' + fmt(pw.peakHigh, s.curr) + '. רק אז אישור כניסה.'
           : 'ממתינים לעצירה: נר שבועי דוג׳י / אדום, או דחייה מ-SMA30 (אפשר בשילוב פיבונאצי). רק שבוע אחרי העצירה יינתן אישור כניסה.');
+    } else if (p.supplyZone && p.stage === 'await_retest') {
+      msg = '⏳ אל תיכנס עדיין — ההתנגדות ' + fmt(p.zoneLo, s.curr) + ' נפרצה, ואזור הקונים ' + fmt(p.zoneLo, s.curr) + '–' + fmt(p.zoneHi, s.curr) + ' הפך לתמיכה. כניסה מעט מעל האזור ב-' + fmt(p.entry, s.curr) +
+        ' בחזרת המחיר אליו · סטופ ' + fmt(p.stop, s.curr) + ' · יעד ' + fmt(p.target, s.curr) + ' (השיא השבועי האחרון).';
     } else if (p.kind === 'pullback' && p.aggrEntry && p.stage !== 'entry') {
       cls = 'near';
       msg = '⚡ המחיר נוגע ב' + (p.sma ? '-SMA30 ' : 'תמיכה ') + lvl + (p.sma ? '' : ' (' + p.touches + ' נגיעות' + (p.body ? ', גופי נרות' : '') + ')') + ' — כניסה אגרסיבית אפשרית מיד על הרמה ' + fmt(p.entry, s.curr) +
