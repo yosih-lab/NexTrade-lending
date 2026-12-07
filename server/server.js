@@ -12,6 +12,41 @@ let compression = null;
 try { compression = require('compression'); } catch (e) { console.warn('[NexTrade] compression not installed — responses are sent uncompressed'); }
 const app     = express();
 
+// ── CRASH GUARDS ─────────────────────────────────────────────────
+// A stray rejected promise / uncaught error (a bad upstream response, a push-service hiccup, one odd stock) must never
+// kill the whole server: Node >= 15 exits with status 1 on those by default and Render then restarts the instance
+// ("Exited with status 1"). They are logged with the full stack instead, so the cause is visible in the Render logs.
+// Errors during start-up (before the port is open) still exit, so a really broken deploy is not hidden.
+let _listening = false;
+process.on('unhandledRejection', (reason) => {
+  console.error('[CRASH-GUARD] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
+});
+process.on('uncaughtException', (err, origin) => {
+  console.error('[CRASH-GUARD] uncaughtException (' + origin + '):', err && err.stack ? err.stack : err);
+  if (!_listening) process.exit(1);
+});
+// memory + uptime heartbeat every 5 min (helps to tell a leak from a code error)
+setInterval(() => {
+  const m = process.memoryUsage();
+  console.log('[Heartbeat] up ' + Math.round(process.uptime() / 60) + 'm · rss ' + Math.round(m.rss / 1048576) + 'MB · heap ' + Math.round(m.heapUsed / 1048576) + 'MB');
+}, 5 * 60 * 1000).unref();
+
+// Express 4 does not catch a rejected promise from an async route handler: forward it to the error middleware
+// (see the end of this file) so the request gets a 500 and the process stays up.
+['get', 'post', 'put', 'delete', 'patch'].forEach((m) => {
+  const orig = app[m].bind(app);
+  app[m] = function (p) {
+    const args = Array.prototype.slice.call(arguments);
+    if (m === 'get' && args.length === 1) return orig(p);   // app.get('setting')
+    return orig.apply(null, args.map((h) => (typeof h !== 'function' || h.length >= 4) ? h : function (req, res, next) {
+      try {
+        const r = h(req, res, next);
+        if (r && typeof r.catch === 'function') r.catch(next);
+      } catch (e) { next(e); }
+    }));
+  };
+});
+
 // ── CONFIG ──────────────────────────────────────────────────────
 const TD_KEY     = process.env.TD_KEY || 'c73725be3168443e88ac257aa9baa547';
 const TD_ORIGIN  = 'https://api.twelvedata.com';
@@ -578,7 +613,9 @@ async function seedAndStart() {
     console.log('[NexTrade] ⚠ No admin env vars — set ADMIN_USER, ADMIN_EMAIL, ADMIN_PASS');
   }
   const total = await countUsers();
-  app.listen(PORT, () => console.log('[NexTrade] ✓ Server ready on port', PORT, '— users:', total));
+  const server = app.listen(PORT, () => { _listening = true; console.log('[NexTrade] ✓ Server ready on port', PORT, '— users:', total); });
+  server.on('error', (e) => { console.error('[NexTrade] server error:', e && e.stack ? e.stack : e); if (!_listening) process.exit(1); });
+  server.on('clientError', (e, socket) => { try { socket.destroy(); } catch (er) {} });
   await initPush();
 
   // Start the server-side signal scanner: load any persisted signals, then scan
@@ -2456,6 +2493,13 @@ app.get('/api/stock/details', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');   // never let the browser cache an error
     res.status(502).json({ error: 'upstream error' });
   }
+});
+
+// ── ERROR HANDLER (last) ───────────────────────────────────────────
+app.use((err, req, res, next) => {
+  console.error('[Express] ' + req.method + ' ' + req.originalUrl + ' →', err && err.stack ? err.stack : err);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ error: 'שגיאת שרת' });
 });
 
 // ── START ──────────────────────────────────────────────────────────
