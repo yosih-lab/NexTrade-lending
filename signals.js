@@ -912,7 +912,15 @@
     return '<div class="aggr-note"><b>⚡ אופציה אגרסיבית</b> · סטופ ' + fmt(a.stop, c) + ' (' + riskPct.toFixed(1) + '%) · יעד ' + fmt(a.target, c) + ' · יחס 1:' + a.rr +
       '<small>' + esc(a.note || '') + '</small></div>';
   }
-  function planBlock(s) { return aggrBlock(s) + (s.plan ? planBanner(s) + planFib(s) + planSteps(s) : ''); }
+  // Same option for a forming-setup (plan) card: the aggressive-entry ruler with a shorter stop under the last weekly low.
+  function planAggrBlock(s) {
+    var a = s.planOnly && s.plan && s.plan.aggr;
+    if (!a || a.stop == null || s.entry == null) return '';
+    var c = s.curr, riskPct = Math.abs(s.entry - a.stop) / s.entry * 100;
+    return '<div class="aggr-note"><b>⚡ אופציה אגרסיבית יותר — סטופ קצר</b> · כניסה ' + fmt(s.entry, c) + ' · סטופ ' + fmt(a.stop, c) + ' (' + riskPct.toFixed(1) + '%) · יעד ' + fmt(a.target, c) + ' · יחס 1:' + a.rr +
+      '<small>' + esc(a.note || '') + '</small></div>';
+  }
+  function planBlock(s) { return aggrBlock(s) + (s.plan ? planBanner(s) + planAggrBlock(s) + planFib(s) + planSteps(s) : ''); }
   // Fibonacci confluence = an extra confirmation that the support is real.
   function planFib(s) {
     var f = s.plan && s.plan.fib;

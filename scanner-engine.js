@@ -1044,10 +1044,13 @@
         // AGGRESSIVE ENTRY: price is touching the support (a strong level, a candle-body support, or SMA30) and there is no
         // confirmation candle yet. The plan entry is then the support itself (bought immediately on the touch). It is
         // always BELOW the solid entry (SMA30 + a hair, after a confirming candle / a rise back above the average).
-        var aggSup = (!(rev && volOk) && nearSup && sup.touches >= CFG.touchSignificant && sup.price <= price * 1.003) ? sup : null;
         var bodySup = !(rev && volOk) ? bodySupport(bars, price) : null;
+        // a flipped level the trader draws through the wick highs (even only 2 swing touches) wins over the body line when
+        // both sit within 1.5% of each other (AAPL: highs 344.57 / 345.34 -> 344.96 support, entry 345.2)
+        var supNearBody = !!(bodySup && nearSup && sup && Math.abs(bodySup.price - sup.price) / sup.price <= 0.015);
+        var aggSup = (!(rev && volOk) && nearSup && (sup.touches >= CFG.touchSignificant || (sup.touches >= 2 && supNearBody)) && sup.price <= price * 1.003) ? sup : null;
         var aggSma = (!(rev && volOk) && nearSMAp && price >= sma30) ? { price: sma30 } : null;
-        var aggH = aggSup && (!bodySup || aggSup.price >= bodySup.price) ? aggSup : bodySup;
+        var aggH = aggSup && (!bodySup || aggSup.price >= bodySup.price || supNearBody) ? aggSup : bodySup;
         var aggBase = aggH && (!aggSma || aggH.price >= aggSma.price || aggH.body) ? aggH : (aggSma || aggH);
         if (aggBase) {
           var isSmaBase = aggBase === aggSma;
@@ -1055,6 +1058,17 @@
             { volContracting: !!vol.contracting, volRatio: +vol.ratio.toFixed(2), zoneLo: isSmaBase ? aggBase.price : aggBase.lo, zoneHi: isSmaBase ? aggBase.price : aggBase.hi, aggrEntry: true, sma: isSmaBase, body: !!aggBase.body });
           if (aheadPlan(res, res.plan.entry, res.plan.stop)) return res;
           res.level = aggBase.price; res.levelTouches = isSmaBase ? 0 : aggBase.touches;
+          // MORE AGGRESSIVE OPTION: the same ruler with a shorter stop, 2% under the lowest low of the last two weekly
+          // candles. Same target, so the reward/risk is clearly above 1:2. Offered only when its risk is <= 80% of the main stop's.
+          var lowRef = Math.min(bars[n - 1].low, n > 1 ? bars[n - 2].low : Infinity);
+          var pE = res.plan.entry, pStopA = lowRef * (1 - CFG.aggrStopBufPct), pRiskA = pE - pStopA, pRiskM = pE - res.plan.stop;
+          if (pRiskA > 0 && pRiskM > 0 && pRiskA <= pRiskM * CFG.aggrMaxRiskRatio) {
+            var pTgtA = Math.max(res.plan.target, pE + CFG.rrTarget * pRiskA);
+            res.plan.aggr = {
+              stop: pStopA, target: pTgtA, rr: Math.round((pTgtA - pE) / pRiskA * 10) / 10, lowRef: lowRef,
+              note: 'סטופ ' + fmt(pStopA) + ' (' + (CFG.aggrStopBufPct * 100) + '% מתחת לשפל השבועי ' + fmt(lowRef) + ') — כניסה בסטופ קצר כזה אגרסיבית יותר ומיועדת רק כאופציה'
+            };
+          }
           var solidE = sma30 * (1 + CFG.solidEntryBufPct);
           if (!isSmaBase && solidE > res.plan.entry * 1.003 && solidE <= price * 1.03) {
             var stS = buildTrade('long', solidE, solidE, atrVal * CFG.retestStopAtr, levels, peak52 * (1 - CFG.peakTargetHaircut), null);
