@@ -1358,6 +1358,12 @@ const SIG_MAX_AGE_MS = parseInt(process.env.SIGNAL_MAX_AGE_MS || String(7 * 24 *
 // An un-tracked signal the scanner has not re-confirmed for this long is dropped (the weekend rest is covered).
 const SIG_STALE_MS = parseInt(process.env.SIGNAL_STALE_MS || String(80 * 3600 * 1000), 10);
 const MAX_PLAN_SIGNALS = parseInt(process.env.MAX_PLAN_SIGNALS || '40', 10);   // cap on "forming setup" cards
+let _planCapLog = 0;
+// A forming-setup ("plan") card is STICKY: one rescan that no longer qualifies (a normal swing of the still-forming weekly
+// candle) does not remove it. It goes only when it has failed to qualify in >= PLAN_MISS_MIN rescans spread over
+// >= PLAN_GRACE_MS, or at once when it is truly irrelevant (stop level broken, earnings blackout, entry published...).
+const PLAN_GRACE_MS = parseInt(process.env.PLAN_GRACE_MS || String(90 * 60 * 1000), 10);
+const PLAN_MISS_MIN = parseInt(process.env.PLAN_MISS_MIN || '3', 10);
 // A published ENTRY signal keeps being tracked (its stop/target are watched every minute) until it exits or this age.
 const TRACK_MAX_AGE_MS = parseInt(process.env.TRACK_MAX_AGE_MS || String(30 * 24 * 3600 * 1000), 10);
 const EXIT_KEEP_MS = 3 * 24 * 3600 * 1000;   // how long an exited (stop/target) signal stays visible
@@ -1480,12 +1486,13 @@ function pruneSignals() {
     if (!b || (isTrackedOpen(s) && !isTrackedOpen(b)) || (isTrackedOpen(s) === isTrackedOpen(b) && s.ts > b.ts)) bestBy[k] = s;
   });
   _sigStore = _sigStore.filter(s => bestBy[(s.sym || '') + '|' + s.direction] === s || (s.tracked && s.exit));
-  // "Plan" (not-yet-enterable) signals are only worth a glance when few: keep the most advanced and closest ones.
+  // "Plan" (not-yet-enterable) signals are only worth a glance when few. The ranking must be STABLE: by how advanced the
+  // setup is, then by age (older first). Ranking by the current distance to the level reshuffled the board on every price update.
   const stageScore = (s) => { const g = s.plan && s.plan.stage; return g === 'entry' ? 4 : (g === 'await_retest' ? 3 : (g === 'holding' ? 2 : 1)); };
-  const planDist = (s) => (s.plan && s.plan.level && s.price) ? Math.abs(s.price - s.plan.level) / s.price : 1;
   const plans = _sigStore.filter(s => s.planOnly && !s.tracked)
-    .sort((a, b) => stageScore(b) - stageScore(a) || planDist(a) - planDist(b));
+    .sort((a, b) => stageScore(b) - stageScore(a) || (a.firstSeen || a.ts) - (b.firstSeen || b.ts) || (a.key < b.key ? -1 : 1));
   const dropPlans = new Set(plans.slice(MAX_PLAN_SIGNALS));
+  if (dropPlans.size && Date.now() - _planCapLog > 3600e3) { _planCapLog = Date.now(); console.log('[Signals] plan cap ' + MAX_PLAN_SIGNALS + ' reached — ' + dropPlans.size + ' plans hidden'); }
   _sigStore = _sigStore.filter(s => !dropPlans.has(s));
   _sigByKey = {};
   _sigStore.forEach(s => { _sigByKey[s.key] = s; });
@@ -1561,6 +1568,10 @@ async function scanSignalsChunk() {
     }
     // the two indices are checked on every cycle
     INDEX_SYMS.forEach(s => { if (chunk.indexOf(s) === -1) chunk.push(s); });
+    // every forming-setup (plan) symbol is re-checked on EVERY cycle, so a card is confirmed, upgraded or retired within
+    // minutes instead of waiting hours for the rotation to come round again
+    const inChunk = new Set(chunk);
+    Object.keys(_sigByKey).forEach(k => { const o = _sigByKey[k]; if (o && o.planOnly && !o.tracked && o.sym && !inChunk.has(o.sym)) { inChunk.add(o.sym); chunk.push(o.sym); } });
 
     let added = 0;
     const newEntries = [];
@@ -1604,6 +1615,22 @@ async function scanSignalsChunk() {
           const dropPlan = () => {
             ['long', 'short'].forEach(d => { delete _sigByKey['plan_' + sym + '_' + d]; });
           };
+          // Soft drop: the scan no longer produces a plan/entry for this symbol. Non-plan leftovers go at once; a plan card
+          // is kept (see PLAN_GRACE_MS) unless its stop level has been broken.
+          const softDrop = (an) => {
+            const nowT = Date.now();
+            Object.keys(_sigByKey).forEach(k => {
+              const o = _sigByKey[k];
+              if (!o || o.sym !== sym || isTrackedOpen(o)) return;
+              if (!o.planOnly) { delete _sigByKey[k]; return; }
+              const broke = an && an.price != null && o.stop != null && ((o.direction === 'long' && an.price <= o.stop) || (o.direction === 'short' && an.price >= o.stop));
+              if (broke) { delete _sigByKey[k]; return; }
+              o.missN = (o.missN || 0) + 1;
+              o.missSince = o.missSince || nowT;
+              if (o.missN >= PLAN_MISS_MIN && nowT - o.missSince >= PLAN_GRACE_MS) delete _sigByKey[k];
+              else o.seen = nowT;
+            });
+          };
           // "Plan" signal: a strong level not yet broken / still inside the 5-candle + retest wait.
           // Shown so the user SEES the setup forming, clearly marked "do not enter yet".
           if (a && a.direction && a.entry == null && a.plan && a.plan.zone && planDue(a.plan) &&
@@ -1620,15 +1647,16 @@ async function scanSignalsChunk() {
             psig.key = pkey;
             psig.seen = Date.now();
             if (prev && prev.plan && prev.plan.level != null && Math.abs(prev.plan.level - a.plan.level) / a.plan.level < 0.03) psig.ts = prev.ts;
+            psig.firstSeen = (prev && (prev.firstSeen || prev.ts)) || psig.ts;
             if (_sigDismissed.has(psig.key)) return;
             if (!prev) added++;
             _sigByKey[pkey] = psig;
             return;
           }
-          if (!a || !a.direction || a.entry == null) { dropStale(null); return; }
+          if (!a || !a.direction || a.entry == null) { softDrop(a); return; }
           if (a.direction === 'short' && noShortSym(sym)) { dropStale(null); return; }   // no shorts in Tel Aviv (stocks and TA-35)
           const armed = a.alertLevel != null && Math.abs(a.price - a.alertLevel) / a.alertLevel <= 0.015;
-          if (a.status !== 'entry' && !armed) { dropStale(null); return; }
+          if (a.status !== 'entry' && !armed) { softDrop(a); return; }
           let earnDate = null;
           try { earnDate = await fetchEarningsDate(sym); } catch (e) { earnDate = null; }
           if (inEarnBlackout(earnDate)) { dropStale(null); return; }
@@ -1655,19 +1683,30 @@ async function scanSignalsChunk() {
     // phone push for every NEW entry signal that survived pruning
     newEntries.forEach(s => { if (_sigByKey[s.key]) pushNewEntry(_sigByKey[s.key]).catch(e => console.error('[Push] send error:', e.message)); });
     if (added) console.log('[Signals] +' + added + ' new · total', _sigStore.length, '· offset', _scanOffset);
-    // best-effort persistence
-    if (supabase && added) { persistSignals().catch(() => {}); }
+    // persist every cycle (updates, upgrades AND removals), so a restart restores exactly the board the user was looking at
+    if (supabase) { persistSignals().catch(() => {}); }
   } finally {
     _scanBusy = false;
   }
 }
 
 // ---- optional Supabase persistence (durable across restarts) ----
+const _persistedKeys = new Set();   // keys known to be stored in the DB as live signals (so removed ones can be deleted there too)
 async function persistSignals() {
   if (!supabase) return;
   try {
-    const rows = _sigStore.slice(0, 300).map(s => ({ key: s.key, ts: s.ts, sym: s.sym, payload: s }));
-    await supabase.from('signals').upsert(rows, { onConflict: 'key' });
+    const keep = _sigStore.slice(0, 300);
+    const rows = keep.map(s => ({ key: s.key, ts: s.ts, sym: s.sym, payload: s }));
+    if (rows.length) await supabase.from('signals').upsert(rows, { onConflict: 'key' });
+    const live = new Set(keep.map(s => s.key));
+    keep.forEach(s => _persistedKeys.add(s.key));
+    // a signal that left the board must also leave the DB: otherwise the next restart brings it back
+    const gone = Array.from(_persistedKeys).filter(k => !live.has(k) && !_sigDismissed.has(k) && k !== '__vapid__');
+    for (let i = 0; i < gone.length; i += 100) {
+      const part = gone.slice(i, i + 100);
+      const { error } = await supabase.from('signals').delete().in('key', part);
+      if (!error) part.forEach(k => _persistedKeys.delete(k));
+    }
   } catch (e) { console.error('[Signals] persist error:', e.message); }
 }
 async function loadSignalsFromDB() {
@@ -1680,7 +1719,7 @@ async function loadSignalsFromDB() {
       const s = r.payload;
       if (!s || !s.key) return;
       if (s.dismissed) { _sigDismissed.add(s.key); delete _sigByKey[s.key]; return; }
-      if (!_sigDismissed.has(s.key)) _sigByKey[s.key] = s;
+      if (!_sigDismissed.has(s.key)) { _sigByKey[s.key] = s; _persistedKeys.add(s.key); }
     });
     _sigStore = Object.keys(_sigByKey).map(k => _sigByKey[k]);
     pruneSignals();
