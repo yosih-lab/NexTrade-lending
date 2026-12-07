@@ -18,7 +18,7 @@ const app     = express();
 // ("Exited with status 1"). They are logged with the full stack instead, so the cause is visible in the Render logs.
 // Errors during start-up (before the port is open) still exit, so a really broken deploy is not hidden.
 let _listening = false;
-const SERVER_BUILD = '20261207b';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
+const SERVER_BUILD = '20261208a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
 console.log('[NexTrade] build ' + SERVER_BUILD);
 process.on('unhandledRejection', (reason) => {
   console.error('[CRASH-GUARD] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
@@ -2257,6 +2257,52 @@ app.get('/yahoo/chart', async (req, res) => {
     if (hit) { res.setHeader('Cache-Control', 'no-store'); return res.type('application/json').send(hit.body); }   // stale beats nothing
     res.setHeader('Cache-Control', 'no-store');
     res.status(502).json({ error: 'upstream error', detail: e.message });
+  }
+});
+
+// ── SYMBOL SEARCH (the whole market, not only the static list) ─────────────────
+// GET /api/symbol-search?q=ADTN → matches from Yahoo's search: stocks, ETFs, indices, futures, crypto, FX.
+// Public + cached (10 min per query) + per-IP rate limit. Options / mutual funds / odd listings are dropped.
+const _ssCache = new Map();            // q -> { ts, data }
+const _ssRate = new Map();             // ip -> { n, t }
+const SS_TYPES = { EQUITY: 'מניה', ETF: 'קרן סל', INDEX: 'מדד', FUTURE: 'חוזה עתידי', CRYPTOCURRENCY: 'קריפטו', CURRENCY: 'מט"ח' };
+app.get('/api/symbol-search', async (req, res) => {
+  const ip = (req.headers['x-forwarded-for'] || req.ip || '').toString().split(',')[0].trim();
+  const now = Date.now(), rl = _ssRate.get(ip);
+  if (rl && now - rl.t < 60000) { if (++rl.n > 60) return res.status(429).json({ error: 'rate' }); }
+  else _ssRate.set(ip, { n: 1, t: now });
+  if (_ssRate.size > 5000) { for (const k of Array.from(_ssRate.keys())) { if (now - _ssRate.get(k).t > 60000) _ssRate.delete(k); } }
+  const q = String(req.query.q || '').trim().slice(0, 40);
+  if (q.length < 2 || !/^[\w .\-^=&\u0590-\u05FF"'!]+$/.test(q)) return res.json({ items: [] });
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  const key = q.toLowerCase(), hit = _ssCache.get(key);
+  if (hit && now - hit.ts < 10 * 60 * 1000) return res.json({ items: hit.data });
+  try {
+    const r = await httpsGetRaw('query2.finance.yahoo.com',
+      '/v1/finance/search?q=' + encodeURIComponent(q) + '&quotesCount=14&newsCount=0&listsCount=0&enableFuzzyQuery=false',
+      { 'User-Agent': YH_UA, 'Accept': 'application/json' }, 7000);
+    if (r.status !== 200) throw new Error('http-' + r.status);
+    const quotes = (JSON.parse(r.body).quotes || []);
+    const seen = {}, items = [];
+    quotes.forEach(x => {
+      if (!x || !x.symbol || !SS_TYPES[x.quoteType] || seen[x.symbol]) return;
+      if (!/^[A-Z0-9.\-^=]{1,15}$/.test(x.symbol)) return;
+      // dated futures contracts (NQZ26.CME ...) are noise: the continuous contract (NQ=F) is enough
+      if (x.quoteType === 'FUTURE' && !/=F$/.test(x.symbol)) return;
+      seen[x.symbol] = 1;
+      const fut = /^([A-Z0-9]+)=F$/.exec(x.symbol);
+      items.push({
+        sym: x.symbol, short: fut ? fut[1] + '1!' : x.symbol.replace(/\.TA$/, ''),
+        name: (x.longname || x.shortname || x.symbol).slice(0, 70),
+        typeLabel: SS_TYPES[x.quoteType], exch: (x.exchDisp || x.exchange || '').toString().slice(0, 18), qt: x.quoteType
+      });
+    });
+    _ssCache.set(key, { ts: now, data: items });
+    if (_ssCache.size > 500) _ssCache.delete(_ssCache.keys().next().value);
+    res.json({ items: items });
+  } catch (e) {
+    console.error('[Search] error', q, e.message);
+    res.status(502).json({ items: [], error: 'upstream' });
   }
 });
 

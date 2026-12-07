@@ -4720,6 +4720,12 @@ var SM_GENERAL = [
   { sym: 'SI=F',      short: 'SILVER', name: 'Silver Futures', cat: 'general' },
   { sym: 'EURUSD=X',  short: 'EURUSD', name: 'Euro / U.S. Dollar', cat: 'general' },
   { sym: 'CLV25.NYM', short: 'CLV2025', name: 'Crude Oil Futures (Oct 2025)', cat: 'general' },
+  // Nasdaq-100 family
+  { sym: '^NDX',  short: 'NDX',   name: 'נסד"ק 100 / נאסד"ק 100 — Nasdaq-100 Index', cat: 'general', typeLabel: 'מדד', exch: 'INDEX' },
+  { sym: 'QQQ',   short: 'QQQ',   name: 'Invesco QQQ Trust — נסד"ק 100 (קרן סל)', cat: 'general', typeLabel: 'קרן סל', exch: 'NASDAQ' },
+  { sym: 'NQ=F',  short: 'NQ1!',  name: 'E-mini Nasdaq-100 Futures — חוזה עתידי נסד"ק 100', cat: 'general', typeLabel: 'חוזה עתידי', exch: 'CME' },
+  { sym: 'SQQQ',  short: 'SQQQ',  name: 'ProShares UltraPro Short QQQ — ממונף פי 3 למטה (שורט)', cat: 'general', typeLabel: 'קרן סל', exch: 'NASDAQ' },
+  { sym: 'TQQQ',  short: 'TQQQ',  name: 'ProShares UltraPro QQQ — ממונף פי 3 למעלה', cat: 'general', typeLabel: 'קרן סל', exch: 'NASDAQ' },
 ];
 
 function openSearchModal() {
@@ -4762,12 +4768,23 @@ function smSetTab(tab) {
   smRender(document.getElementById('smInput') ? document.getElementById('smInput').value.trim() : '');
 }
 
-function smRender(q) {
+function smRender(q, fromRemote) {
   var body = document.getElementById('smBody');
   if (!body) return;
+  if (!fromRemote) smRemoteFetch(q);
   var items = smGetItems(smCurrentTab, q);
+  var pending = false;
+  if (q && _smRemote.q === q) {
+    var have = {}; items.forEach(function(it) { have[it.sym] = 1; });
+    smRemoteFor(smCurrentTab, _smRemote.items).forEach(function(it) {
+      if (have[it.sym]) return;
+      have[it.sym] = 1; items.push(it);
+      if (typeof NAMES !== 'undefined' && !NAMES[it.sym]) NAMES[it.sym] = it.name;   // so the watchlist shows a proper name
+    });
+    pending = _smRemote.busy;
+  } else if (q && q.length >= 2) pending = true;
   if (!items.length) {
-    body.innerHTML = '<div class="sm-empty">' + (q ? 'לא נמצאו תוצאות עבור "' + q + '"' : 'אין פריטים') + '</div>';
+    body.innerHTML = '<div class="sm-empty">' + (q ? (pending ? 'מחפש "' + q + '"…' : 'לא נמצאו תוצאות עבור "' + q + '"') : 'אין פריטים') + '</div>';
     return;
   }
   var wl = watchlist || [];
@@ -4835,7 +4852,7 @@ function smGetItems(tab, q) {
       var isFuture = s.indexOf('=F') !== -1 || /\.(NYM|CMX|CBT|NYB)$/.test(s);
       var typeLabel = isCrypto ? 'קריפטו' : isIndex ? 'מדד' : isForex ? 'מט"ח' : isFuture ? 'סחורה' : 'מניה';
       var exch = isCrypto ? 'CRYPTO' : isIndex ? 'INDEX' : isForex ? 'FX' : isFuture ? 'FUT' : 'US';
-      return { sym: it.sym, short: it.short, name: it.name, typeLabel: typeLabel, exch: exch };
+      return { sym: it.sym, short: it.short, name: it.name, typeLabel: it.typeLabel || typeLabel, exch: it.exch || exch };
     });
   };
 
@@ -4855,10 +4872,46 @@ function smGetItems(tab, q) {
     var it = source[i];
     var su = it.short.toUpperCase();
     if (su.indexOf(qu) === 0) starts.push(it);
-    else if (su.indexOf(qu) !== -1 || (it.name && it.name.indexOf(q) !== -1)) contains.push(it);
+    else if (su.indexOf(qu) !== -1 || (it.name && it.name.toUpperCase().indexOf(qu) !== -1)) contains.push(it);
     if (starts.length >= 20) break;
   }
   return starts.concat(contains).slice(0, 30);
+}
+
+// ---- live symbol search (server → Yahoo): finds ANY listed stock / ETF / index / future, not only the built-in list ----
+var _smRemote = { q: '', items: [], busy: false };
+var _smRemoteCache = {};
+var _smRemoteTimer = null;
+function smRemoteFor(tab, items) {
+  return items.filter(function(it) {
+    if (tab === 'tase') return /\.TA$/i.test(it.sym);
+    if (tab === 'us') return !/\.TA$/i.test(it.sym) && (it.qt === 'EQUITY' || it.qt === 'ETF');
+    if (tab === 'indices') return it.qt === 'INDEX' || it.qt === 'FUTURE' || it.qt === 'CURRENCY' || it.qt === 'CRYPTOCURRENCY';
+    return true;
+  });
+}
+function smRemoteFetch(q) {
+  clearTimeout(_smRemoteTimer);
+  if (!q || q.length < 2) { _smRemote = { q: q || '', items: [], busy: false }; return; }
+  var key = q.toLowerCase();
+  if (_smRemoteCache[key]) { _smRemote = { q: q, items: _smRemoteCache[key], busy: false }; return; }
+  _smRemote = { q: q, items: [], busy: true };
+  _smRemoteTimer = setTimeout(function() {
+    fetch(API_BASE + '/api/symbol-search?q=' + encodeURIComponent(q))
+      .then(function(r) { return r.ok ? r.json() : { items: [] }; })
+      .then(function(d) {
+        var items = (d && d.items) || [];
+        _smRemoteCache[key] = items;
+        var inp = document.getElementById('smInput');
+        if (!inp || inp.value.trim() !== q) return;          // the user kept typing
+        _smRemote = { q: q, items: items, busy: false };
+        smRender(q, true);
+      })
+      .catch(function() {
+        var inp = document.getElementById('smInput');
+        if (inp && inp.value.trim() === q) { _smRemote.busy = false; smRender(q, true); }
+      });
+  }, 250);
 }
 
 function smPick(sym) {
