@@ -18,7 +18,7 @@ const app     = express();
 // ("Exited with status 1"). They are logged with the full stack instead, so the cause is visible in the Render logs.
 // Errors during start-up (before the port is open) still exit, so a really broken deploy is not hidden.
 let _listening = false;
-const SERVER_BUILD = '20261208a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
+const SERVER_BUILD = '20261209a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
 console.log('[NexTrade] build ' + SERVER_BUILD);
 process.on('unhandledRejection', (reason) => {
   console.error('[CRASH-GUARD] unhandledRejection:', reason && reason.stack ? reason.stack : reason);

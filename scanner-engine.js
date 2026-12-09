@@ -41,7 +41,11 @@
     retestStopAtr: 0.75,    // retest setups: the flipped level is strong, so the stop sits only 0.75 ATR beyond it
     minStopPct: 0.06,       // the stop is never closer than 6% of the entry price (weekly chart needs room for a normal wick)
     shortStopBufPct: 0.025, // short stop = 2.5% above the highest high of the last two weekly candles (when tighter than the ATR stop)
-    pumpMinPct: 0.10,       // PUMP: a rally of >= 10% (lowest low -> peak high) inside pumpLookback weeks...
+    pumpMinPct: 0.10,       // DUMP (mirror, for longs): a drop of >= 10% (highest high -> trough low) inside pumpLookback weeks...
+    rallyShortMinPct: 0.07, // RALLY INTO RESISTANCE (for shorts): a rise of >= 7%, from the lowest low of the last pumpLookback weeks to the peak
+    rallyVolWeeks: 13,      // ...the rally weeks must trade above the average volume of the 13 weeks (3 months) before the rally
+    rallyVolRatio: 1.0,
+    rallyDojiNearPct: 0.04, // ...and a short is released only by a weekly doji whose high is within 4% of the rally peak, plus one completed week
     pumpLookback: 10,       // ...measured over the last 10 weeks
     pumpPeakAge: 6,         // ...whose peak is at most 6 weeks old (an older pump is already digested)
     pumpVolRatio: 1.1,      // ...with volume of the 3 weeks BEFORE the peak candle >= 1.1x the 3 weeks before those
@@ -425,7 +429,7 @@
     var hi = function (i) { return down ? bars[i].low : bars[i].high; };
     var lo = function (i) { return down ? bars[i].high : bars[i].low; };
     var better = function (a, b) { return down ? a <= b : a >= b; };
-    var p = n - CFG.pumpLookback, i;
+    var p = down ? n - CFG.pumpLookback : n - 1 - CFG.pumpPeakAge, i;   // up: the RECENT peak (last 6 weeks), not an older, higher one
     for (i = p; i < n; i++) if (better(hi(i), hi(p))) p = i;
     if (n - 1 - p > CFG.pumpPeakAge) return none;
     var origin = down ? -Infinity : Infinity, lowIdx = p;
@@ -433,28 +437,41 @@
       if (down ? lo(i) > origin : lo(i) < origin) { origin = lo(i); lowIdx = i; }
     }
     var rally = down ? 1 - bars[p].low / origin : bars[p].high / origin - 1;
-    if (!(rally >= CFG.pumpMinPct) || p < 6) return none;
-    var v1 = 0, v0 = 0, bulls = 0;
-    for (i = p - 3; i < p; i++) { v1 += bars[i].volume || 0; if (down ? bars[i].close < bars[i].open : bars[i].close >= bars[i].open) bulls++; }
-    for (i = p - 6; i < p - 3; i++) v0 += bars[i].volume || 0;
-    var volRatio = v0 > 0 ? v1 / v0 : 0;
-    if (volRatio < CFG.pumpVolRatio || bulls < 2) return none;
+    var minPct = down ? CFG.pumpMinPct : CFG.rallyShortMinPct;
+    if (!(rally >= minPct) || p < 6) return none;
+    var v1 = 0, v0 = 0, bulls = 0, volRatio;
+    if (down) {
+      for (i = p - 3; i < p; i++) { v1 += bars[i].volume || 0; if (bars[i].close < bars[i].open) bulls++; }
+      for (i = p - 6; i < p - 3; i++) v0 += bars[i].volume || 0;
+      volRatio = v0 > 0 ? v1 / v0 : 0;
+      if (volRatio < CFG.pumpVolRatio || bulls < 2) return none;
+    } else {
+      // RALLY INTO RESISTANCE (a short is being considered): the weeks of the rally trade, on average, above the average
+      // volume of the 3 months (13 weeks) that preceded the rally. No candle-colour condition: the rally may be 1 candle or many.
+      var legS = 0, legN = 0, mS = 0, mN = 0;
+      for (i = lowIdx; i <= p; i++) { legS += bars[i].volume || 0; legN++; }
+      for (i = Math.max(0, lowIdx - CFG.rallyVolWeeks); i < lowIdx; i++) { mS += bars[i].volume || 0; mN++; }
+      volRatio = (mN >= 8 && mS > 0 && legN > 0) ? (legS / legN) / (mS / mN) : 0;
+      if (volRatio < CFG.rallyVolRatio) return none;
+    }
     var stall = -1, kind = null;
     for (i = p; i < n; i++) {
-      var b = bars[i], rng = b.high - b.low || 1e-9, s30 = sma(bars, CFG.smaPeriod, i);
+      var b = bars[i], rng = b.high - b.low || 1e-9;
       if (down) {
         if (b.close > b.open) { stall = i; kind = 'green'; }
         else if (Math.abs(b.close - b.open) / rng <= CFG.stallBodyRatio) { stall = i; kind = 'doji'; }
-      } else if (b.close < b.open) { stall = i; kind = 'red'; }
-      else if (Math.abs(b.close - b.open) / rng <= CFG.stallBodyRatio) { stall = i; kind = 'doji'; }
-      else if (s30 != null && b.high >= s30 * 0.985 && b.close < s30) { stall = i; kind = 'sma30'; }
+      } else if (Math.abs(b.close - b.open) / rng <= CFG.stallBodyRatio && b.high >= bars[p].high * (1 - CFG.rallyDojiNearPct)) {
+        // the ONLY stall that releases a short: a weekly doji on the resistance (high within 4% of the rally peak)
+        stall = i; kind = 'doji';
+      }
       if (stall >= 0) break;
     }
     return {
       pumped: true, rallyPct: rally, rallyLow: origin, peakIdx: p, peakHigh: down ? bars[p].low : bars[p].high, peakTime: bars[p].time,
       weeks: p - lowIdx,
       volRatio: volRatio, stallIdx: stall, stallKind: kind, stallTime: stall >= 0 ? bars[stall].time : null,
-      confirmed: down ? stall >= 0 : (stall >= 0 && stall <= n - 2)
+      // the last bar is the still-forming week: a completed confirming week needs the doji to be at least 2 bars back
+      confirmed: down ? stall >= 0 : (stall >= 0 && stall <= n - 3)
     };
   }
 
@@ -1366,12 +1383,12 @@
       }
       return p;
     }
-    // PUMP gate text: why a short into a fast rally is on hold (or released).
+    // PUMP gate text: why a short into a rally toward resistance is on hold (or released).
     function pumpText() {
       var pct = Math.round(pump.rallyPct * 100) + '%';
-      var head = 'המחיר עלה ' + pct + ' ב-' + pump.weeks + ' שבועות בנרות חזקים ובמחזורים מתרחבים (x' + pump.volRatio.toFixed(1) + ') — ';
-      if (pump.stallIdx < 0) return head + 'לא נכנסים עד לעצירה במחיר: נר שבועי דוג׳י / אדום, או דחייה מ-SMA30 (אפשר בשילוב פיבונאצי). רק שבוע אחרי העצירה יינתן אישור כניסה';
-      return head + 'זוהתה עצירה (' + ({ red: 'נר אדום', doji: 'נר דוג׳י', sma30: 'דחייה מ-SMA30' })[pump.stallKind] + ' ' + pump.stallTime + ') — להמתין לשבוע אישור נוסף בלי שיא חדש מעל ' + fmt(pump.peakHigh) + '. רק אז אישור כניסה';
+      var head = 'המחיר עלה ' + pct + ' ב-' + (pump.weeks + 1) + ' נרות שבועיים לעבר ההתנגדות, במחזורי מסחר גבוהים מהממוצע של 3 החודשים האחרונים (פי ' + pump.volRatio.toFixed(1) + ') — ';
+      if (pump.stallIdx < 0) return head + 'אין שורט עד שהמחיר נעצר על ההתנגדות: נר שבועי דוג׳י, ורק אחריו (נר נוסף שהושלם) יינתן אישור';
+      return head + 'נר דוג׳י נוצר (' + pump.stallTime + ') — להמתין לנר שבועי נוסף שיושלם בלי שיא חדש מעל ' + fmt(pump.peakHigh) + '. רק אז אישור לשורט';
     }
     function pumpPayload() {
       return { rallyPct: Math.round(pump.rallyPct * 1000) / 10, weeks: pump.weeks, volRatio: Math.round(pump.volRatio * 100) / 100, peakHigh: pump.peakHigh, stall: pump.stallIdx >= 0 ? { kind: pump.stallKind, time: pump.stallTime } : null, confirmed: pump.confirmed };
@@ -1403,12 +1420,14 @@
         r.entry = r.stop = r.target = null; r.aggr = null;
         if (r.disq.indexOf('pump_wait') === -1) r.disq.push('pump_wait');
         r.reasons.push(pumpText());
+        // a short that came from a range-boundary break or an SMA30 rejection has no plan card yet: show it as "forming"
+        if (!r.plan && r.level != null) { try { r.plan = makePlan('breakdown', 'short', r.level, r.levelTouches || 0, CFG.holdCandles, 'await_retest'); } catch (e) { r.plan = null; } }
         if (r.plan) { r.plan.stage = 'await_retest'; r.plan.pumpWait = pumpPayload(); }
         var alP = alertFor(entry, px);
         r.alertLevel = alP.level; r.alertSide = alP.side;
         return r;
       }
-      if (dir === 'short' && pump.pumped && pump.confirmed) r.reasons.push('אחרי עלייה של ' + Math.round(pump.rallyPct * 100) + '% — זוהתה עצירה (' + pump.stallTime + ') ועבר שבוע אישור: כניסה לשורט מאושרת');
+      if (dir === 'short' && pump.pumped && pump.confirmed) r.reasons.push('אחרי עלייה של ' + Math.round(pump.rallyPct * 100) + '% לעבר ההתנגדות — נר דוג׳י (' + pump.stallTime + ') ונר אישור שהושלם: שורט מאושר');
       // Hard rule: never a SHORT entry while price is at/above SMA30.
       if (dir === 'short' && px >= sma30) {
         r.status = 'reject'; r.direction = null; r.setup = null;
