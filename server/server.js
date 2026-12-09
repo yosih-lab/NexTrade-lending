@@ -18,7 +18,7 @@ const app     = express();
 // ("Exited with status 1"). They are logged with the full stack instead, so the cause is visible in the Render logs.
 // Errors during start-up (before the port is open) still exit, so a really broken deploy is not hidden.
 let _listening = false;
-const SERVER_BUILD = '20261209a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
+const SERVER_BUILD = '20261210a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
 console.log('[NexTrade] build ' + SERVER_BUILD);
 process.on('unhandledRejection', (reason) => {
   console.error('[CRASH-GUARD] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
@@ -50,11 +50,20 @@ setInterval(() => {
 });
 
 // ── CONFIG ──────────────────────────────────────────────────────
-const TD_KEY     = process.env.TD_KEY || 'c73725be3168443e88ac257aa9baa547';
+// The Twelve Data key exists ONLY as the TD_KEY environment variable (Render → Environment). It is never in the code.
+const TD_KEY     = process.env.TD_KEY || '';
 const TD_ORIGIN  = 'https://api.twelvedata.com';
 const PORT       = process.env.PORT || 3000;
 const ALLOWED    = ['https://getnexttrade.com','https://www.getnexttrade.com'];
-const JWT_SECRET = process.env.JWT_SECRET || 'nexttrade_jwt_secret_change_me';
+// JWT signing secret. Normally JWT_SECRET (Render env). If it is missing, derive a stable secret from another server
+// secret (so a missing variable never means a publicly known secret), or use a random one for this run.
+const JWT_SECRET = (function () {
+  if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
+  const base = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_KEY || process.env.STRIPE_SECRET_KEY || process.env.ADMIN_PASS || '';
+  console.warn('[NexTrade] ⚠ JWT_SECRET is not set — set it in Render → Environment (a long random string).');
+  if (base) return require('crypto').createHmac('sha256', base).update('nexttrade-jwt-v1').digest('hex');
+  return require('crypto').randomBytes(48).toString('hex');
+})();
 const MAX_USERS  = 100;
 const USERS_FILE = path.join(__dirname, 'users.json');
 
@@ -277,15 +286,29 @@ app.post('/api/billing/webhook', express.raw({ type: 'application/json' }), asyn
 });
 
 // ── BODY PARSER ──────────────────────────────────────────────────
+// Render sits behind a proxy: trust ONE hop so req.ip is the real client address (rate limits depend on it).
+app.set('trust proxy', 1);
+// Security headers on every API response.
+app.use(function (req, res, next) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.removeHeader('X-Powered-By');
+  next();
+});
 if (compression) app.use(compression());
 app.use(express.json({ limit: '1mb' }));
 
 // ── CORS ─────────────────────────────────────────────────────────
+// Only our own site may call the API from a browser. (http://localhost is allowed for development only; set
+// DISABLE_DEV_ORIGINS=1 on Render to turn even that off.)
 app.use(function(req, res, next) {
   const origin = req.headers.origin || '';
-  const dev    = origin.startsWith('http://localhost') || origin.startsWith('http://127.');
+  const dev    = process.env.DISABLE_DEV_ORIGINS !== '1' && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
   if (ALLOWED.includes(origin) || dev) {
-    res.setHeader('Access-Control-Allow-Origin', origin || '*');
+    res.setHeader('Access-Control-Allow-Origin', origin);
   }
   res.vary('Origin');   // responses differ per origin → caches (browser / CDN) must key on it
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
@@ -636,16 +659,34 @@ async function seedAndStart() {
 }
 
 // ── AUTH MIDDLEWARE ───────────────────────────────────────────────
+// The token proves WHO the user is; the role is re-read from the database (cached 60 s), so a demoted or deleted account
+// loses its access within a minute instead of keeping it for the 30 days the token lives. A database hiccup falls back to the token.
+const _liveUser = new Map();   // id -> { ts, exists, role }
+async function liveUser(id) {
+  const now = Date.now(), c = _liveUser.get(id);
+  if (c && now - c.ts < 60000) return c;
+  let rec;
+  try {
+    const u = await getUserById(id);
+    rec = { ts: now, exists: !!u, role: u ? u.role : null, ok: true };
+  } catch (e) { rec = { ts: now - 50000, exists: true, role: null, ok: false }; }   // retry soon
+  _liveUser.set(id, rec);
+  if (_liveUser.size > 2000) _liveUser.delete(_liveUser.keys().next().value);
+  return rec;
+}
 function requireAuth(req, res, next) {
   const header = req.headers.authorization || '';
   const token  = header.replace('Bearer ', '').trim();
   if (!token) return res.status(401).json({ error: 'לא מחובר' });
-  try {
-    req.user = jwt.verify(token, JWT_SECRET);
+  let payload;
+  try { payload = jwt.verify(token, JWT_SECRET); }
+  catch(e) { return res.status(401).json({ error: 'טוקן לא תקין' }); }
+  liveUser(payload.id).then(function (lu) {
+    if (lu.ok && !lu.exists) return res.status(401).json({ error: 'החשבון אינו קיים' });
+    req.user = payload;
+    if (lu.ok && lu.role) req.user = Object.assign({}, payload, { role: lu.role });
     next();
-  } catch(e) {
-    res.status(401).json({ error: 'טוקן לא תקין' });
-  }
+  }).catch(function () { req.user = payload; next(); });
 }
 function requireAdmin(req, res, next) {
   requireAuth(req, res, function() {
@@ -656,24 +697,55 @@ function requireAdmin(req, res, next) {
 
 // ── AUTH ROUTES ───────────────────────────────────────────────────
 
+// ── LOGIN / REGISTER THROTTLING ───────────────────────────────────
+// In-memory (per server process). 10 failed logins per 15 minutes per IP and per account, then 429 until the window ends.
+const _authFails = new Map();   // key -> { n, first }
+const AUTH_WINDOW_MS = 15 * 60 * 1000, AUTH_MAX_FAILS = 10;
+function authBlocked(key) {
+  const r = _authFails.get(key), now = Date.now();
+  if (!r) return false;
+  if (now - r.first > AUTH_WINDOW_MS) { _authFails.delete(key); return false; }
+  return r.n >= AUTH_MAX_FAILS;
+}
+function authFail(key) {
+  const now = Date.now(), r = _authFails.get(key);
+  if (!r || now - r.first > AUTH_WINDOW_MS) _authFails.set(key, { n: 1, first: now });
+  else r.n++;
+  if (_authFails.size > 20000) { for (const k of Array.from(_authFails.keys())) { if (now - _authFails.get(k).first > AUTH_WINDOW_MS) _authFails.delete(k); } }
+}
+const _regRate = new Map();     // ip -> { n, first }   (5 sign-ups per hour per IP)
+function regLimited(ip) {
+  const now = Date.now(), r = _regRate.get(ip);
+  if (!r || now - r.first > 3600e3) { _regRate.set(ip, { n: 1, first: now }); return false; }
+  return ++r.n > 5;
+}
+// Usernames are shown inside the admin panel: letters (any language), digits, space, . _ - only.
+const USERNAME_RE = /^[\p{L}\p{N} ._\-]{2,40}$/u;
+const EMAIL_RE = /^[^\s@<>"']{1,64}@[^\s@<>"']{1,255}$/;
+
 // Register
 app.post('/api/register', async (req, res) => {
-  console.log('[NexTrade] POST /api/register — body:', JSON.stringify({ username: req.body?.username, email: req.body?.email }));
   const { username, email, password } = req.body || {};
-  if (!username || !email || !password) return res.status(400).json({ error: 'נא למלא שם משתמש, אימייל וסיסמה' });
+  if (typeof username !== 'string' || typeof email !== 'string' || typeof password !== 'string' || !username || !email || !password) {
+    return res.status(400).json({ error: 'נא למלא שם משתמש, אימייל וסיסמה' });
+  }
+  if (!USERNAME_RE.test(username.trim())) return res.status(400).json({ error: 'שם משתמש: 2–40 תווים, אותיות, ספרות, רווח, נקודה, מקף או קו תחתון בלבד' });
+  if (!EMAIL_RE.test(email.trim()) || email.length > 254) return res.status(400).json({ error: 'כתובת האימייל אינה תקינה' });
   if (password.length < 6) return res.status(400).json({ error: 'סיסמה חייבת להכיל לפחות 6 תווים' });
+  if (password.length > 200) return res.status(400).json({ error: 'הסיסמה ארוכה מדי' });
+  if (regLimited(req.ip)) return res.status(429).json({ error: 'יותר מדי הרשמות מהכתובת הזו. נסה שוב מאוחר יותר' });
   try {
     const total = await countUsers();
-    console.log('[NexTrade] Current users:', total, '/', MAX_USERS);
     if (total >= MAX_USERS) return res.status(400).json({ error: 'מקסימום ' + MAX_USERS + ' משתמשים הושג' });
-    if (await findByUsername(username)) return res.status(400).json({ error: 'שם המשתמש כבר תפוס' });
-    if (await findByEmail(email))    return res.status(400).json({ error: 'האימייל כבר רשום' });
-    const hash = await bcrypt.hash(password, 10);
-    const role = total === 0 ? 'admin' : 'user'; // first user = admin
-    const newUser = await createUser({ username, email, hash, role });
+    if (await findByUsername(username.trim())) return res.status(400).json({ error: 'שם המשתמש כבר תפוס' });
+    if (await findByEmail(email.trim()))    return res.status(400).json({ error: 'האימייל כבר רשום' });
+    const hash = await bcrypt.hash(password, 12);
+    // The first user becomes admin only when no ADMIN_USER is configured (otherwise the admin is seeded from the env vars).
+    const role = (total === 0 && !process.env.ADMIN_USER) ? 'admin' : 'user';
+    const newUser = await createUser({ username: username.trim(), email: email.trim(), hash, role });
     // Grant every new user a one-time 7-day premium trial.
     if (role !== 'admin') { await startTrialForUser(newUser.id); }
-    console.log('[NexTrade] ✓ Registered:', username, 'id:', newUser.id, 'role:', role, '| Total:', total + 1);
+    console.log('[NexTrade] ✓ Registered id:', newUser.id, 'role:', role, '| Total:', total + 1);
     res.json({ ok: true, message: role === 'admin' ? 'נרשמת כמנהל מערכת' : 'נרשמת בהצלחה' });
   } catch(e) {
     console.error('[NexTrade] ✗ Register error:', e.message);
@@ -684,21 +756,21 @@ app.post('/api/register', async (req, res) => {
 // Login
 app.post('/api/login', async (req, res) => {
   const { username, password } = req.body || {};
-  console.log('[NexTrade] POST /api/login — username:', username);
-  if (!username || !password) return res.status(400).json({ error: 'נא למלא שם משתמש וסיסמה' });
+  if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) return res.status(400).json({ error: 'נא למלא שם משתמש וסיסמה' });
+  if (username.length > 254 || password.length > 200) return res.status(400).json({ error: 'שם משתמש או סיסמה שגויים' });
+  const kIp = 'ip:' + req.ip, kUser = 'u:' + username.trim().toLowerCase();
+  if (authBlocked(kIp) || authBlocked(kUser)) return res.status(429).json({ error: 'יותר מדי ניסיונות כושלים. נסה שוב בעוד 15 דקות' });
   try {
-    const user = await findByUsernameOrEmail(username);
-    if (!user) {
-      console.log('[NexTrade] ✗ User not found:', username);
-      return res.status(401).json({ error: 'משתמש לא נמצא' });
+    const user = await findByUsernameOrEmail(username.trim());
+    // one identical answer for "no such user" and "wrong password" (no account enumeration); a hash is always compared so timing is similar
+    const ok = await bcrypt.compare(password, user ? user.hash : '$2a$12$C6UzMDM.H6dfI/f/IKcEeO5y7qZtwVDQp3rT1x0Zr0S1YQkR7Zk9G');
+    if (!user || !ok) {
+      authFail(kIp); authFail(kUser);
+      return res.status(401).json({ error: 'שם משתמש או סיסמה שגויים' });
     }
-    const ok = await bcrypt.compare(password, user.hash);
-    if (!ok) {
-      console.log('[NexTrade] ✗ Wrong password for:', username);
-      return res.status(401).json({ error: 'סיסמה שגויה' });
-    }
+    _authFails.delete(kUser);
     const token = jwt.sign({ id: user.id, username: user.username, role: user.role }, JWT_SECRET, { expiresIn: '30d' });
-    console.log('[NexTrade] ✓ Login success:', user.username, 'role:', user.role);
+    console.log('[NexTrade] ✓ Login success id:', user.id, 'role:', user.role);
     res.json(Object.assign({ token, username: user.username, role: user.role, mode: user.mode || null }, planPayload(user)));
   } catch(e) {
     console.error('[NexTrade] ✗ Login error:', e.message);
@@ -1214,6 +1286,7 @@ async function fetchJSON(url) {
 }
 
 async function runScan(symbols) {
+  if (!TD_KEY) return scannerCache.data;
   if (Date.now() - scannerCache.ts < SCAN_TTL && scannerCache.data.length) {
     return scannerCache.data;
   }
@@ -2142,19 +2215,7 @@ app.get('/', async (req, res) => {
   res.json({ status: 'ok', service: 'NexTrade API Proxy', storage: supabase ? 'supabase' : 'in-memory', users: total, uptime: Math.floor(process.uptime()) + 's' });
 });
 
-// Debug endpoint — see users without auth (no passwords/hashes)
-app.get('/api/debug/users', async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  const users = (await getAllUsers()).map(u => ({ id: u.id, username: u.username, role: u.role }));
-  res.json({ count: users.length, users });
-});
-
-// Debug endpoint — reset all users (for development only)
-app.delete('/api/debug/reset', async (req, res) => {
-  await deleteAllUsers();
-  console.log('[NexTrade] ⚠ All users deleted via debug reset');
-  res.json({ ok: true, message: 'All users deleted' });
-});
+// (The unauthenticated /api/debug/* endpoints were removed: one of them deleted every user, the other listed all accounts.)
 
 // Scanner endpoint — shared cache for all users
 // GET /scan?symbols=TEVA.TA,ELBIT.TA,...
@@ -2170,19 +2231,40 @@ app.get('/scan', async (req, res) => {
   }
 });
 
-// Generic TwelveData proxy — hides API key
+// Twelve Data proxy — the API key stays on the server. Locked down: only the endpoints the app really uses, the client can
+// never send its own apikey, parameters are validated, every IP is rate limited and answers are cached for a minute.
 // GET /td/time_series?symbol=TEVA.TA&interval=1day&...
+const TD_ALLOWED = { time_series: 1, quote: 1, logo: 1, stocks: 1 };
+const TD_PARAM_RE = /^[A-Za-z0-9.,:\-_ ^=\/]{0,60}$/;
+const _tdRate = new Map();     // ip -> { n, t }
+const _tdCache = new Map();    // url -> { ts, body }
 app.get('/td/*', async (req, res) => {
-  const endpoint = req.params[0]; // e.g. "time_series"
-  const params   = new URLSearchParams(req.query);
+  if (!TD_KEY) return res.status(503).json({ error: 'data service not configured' });
+  const endpoint = String(req.params[0] || '');
+  if (!TD_ALLOWED[endpoint]) return res.status(404).json({ error: 'not found' });
+  const now = Date.now(), rl = _tdRate.get(req.ip);
+  if (rl && now - rl.t < 60000) { if (++rl.n > 40) return res.status(429).json({ error: 'rate' }); }
+  else _tdRate.set(req.ip, { n: 1, t: now });
+  if (_tdRate.size > 5000) { for (const k of Array.from(_tdRate.keys())) { if (now - _tdRate.get(k).t > 60000) _tdRate.delete(k); } }
+  const params = new URLSearchParams();
+  for (const k of Object.keys(req.query)) {
+    if (k.toLowerCase() === 'apikey' || !/^[a-z_]{1,20}$/.test(k)) continue;
+    const v = String(req.query[k]);
+    if (!TD_PARAM_RE.test(v)) return res.status(400).json({ error: 'bad parameter' });
+    params.set(k, v);
+  }
+  if (params.has('outputsize') && !(parseInt(params.get('outputsize'), 10) <= 5000)) params.set('outputsize', '5000');
+  const cacheKey = endpoint + '?' + params.toString();
+  const hit = _tdCache.get(cacheKey);
+  res.setHeader('Cache-Control', 'no-store');
+  if (hit && now - hit.ts < 60000) return res.json(hit.body);
   params.set('apikey', TD_KEY);
-  const tdURL = `${TD_ORIGIN}/${endpoint}?${params.toString()}`;
   try {
-    const data = await fetchJSON(tdURL);
-    res.setHeader('Cache-Control', 'no-store');
+    const data = await fetchJSON(`${TD_ORIGIN}/${endpoint}?${params.toString()}`);
+    if (data && data.status !== 'error') { _tdCache.set(cacheKey, { ts: now, body: data }); if (_tdCache.size > 300) _tdCache.delete(_tdCache.keys().next().value); }
     res.json(data);
   } catch(e) {
-    res.status(502).json({ error: 'upstream error', detail: e.message });
+    res.status(502).json({ error: 'upstream error' });
   }
 });
 
@@ -2256,7 +2338,7 @@ app.get('/yahoo/chart', async (req, res) => {
   } catch (e) {
     if (hit) { res.setHeader('Cache-Control', 'no-store'); return res.type('application/json').send(hit.body); }   // stale beats nothing
     res.setHeader('Cache-Control', 'no-store');
-    res.status(502).json({ error: 'upstream error', detail: e.message });
+    res.status(502).json({ error: 'upstream error' });
   }
 });
 
@@ -2267,7 +2349,7 @@ const _ssCache = new Map();            // q -> { ts, data }
 const _ssRate = new Map();             // ip -> { n, t }
 const SS_TYPES = { EQUITY: 'מניה', ETF: 'קרן סל', INDEX: 'מדד', FUTURE: 'חוזה עתידי', CRYPTOCURRENCY: 'קריפטו', CURRENCY: 'מט"ח' };
 app.get('/api/symbol-search', async (req, res) => {
-  const ip = (req.headers['x-forwarded-for'] || req.ip || '').toString().split(',')[0].trim();
+  const ip = req.ip || 'x';   // trust proxy = 1: the real client address; the X-Forwarded-For header itself can be forged
   const now = Date.now(), rl = _ssRate.get(ip);
   if (rl && now - rl.t < 60000) { if (++rl.n > 60) return res.status(429).json({ error: 'rate' }); }
   else _ssRate.set(ip, { n: 1, t: now });

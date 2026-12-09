@@ -1,6 +1,8 @@
 <!DOCTYPE html>
 <html lang="he" dir="rtl">
 <head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' https://nextrade-lending.onrender.com https://query1.finance.yahoo.com https://query2.finance.yahoo.com https://api.emailjs.com https://formspree.io http://localhost:* http://127.0.0.1:*; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self' https://formspree.io">
+<script>if(top!==self){document.documentElement.style.display="none";try{top.location=self.location;}catch(e){}}</script>
 <script>if(location.hostname==='www.getnexttrade.com'){location.href='https://getnexttrade.com'+location.pathname+location.search+location.hash;}</script>
 <script>try{sessionStorage.setItem('ntHome','1');}catch(e){}</script>
   <meta charset="UTF-8"/>
@@ -191,7 +193,8 @@
 </div>
 
 <script>
-  var API_BASE = localStorage.getItem('nt_api_base') || 'https://nextrade-lending.onrender.com';
+  function ntSafeBase(v){ v = String(v||'').trim(); return (/^https:\/\/(nextrade-lending\.onrender\.com|([a-z0-9-]+\.)?getnexttrade\.com)\/?$/i.test(v) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/i.test(v)) ? v.replace(/\/$/,'') : 'https://nextrade-lending.onrender.com'; }
+  var API_BASE = ntSafeBase(localStorage.getItem('nt_api_base'));
 
   function switchTab(t) {
     document.getElementById('formLogin').style.display    = t==='login'    ? '' : 'none';
@@ -311,6 +314,7 @@
   function saveApiBase() {
     var val = (document.getElementById('apiBaseInput').value || '').trim().replace(/\/$/, '');
     if (!val) return;
+    val = ntSafeBase(val);
     localStorage.setItem('nt_api_base', val);
     API_BASE = val;
     checkServer();

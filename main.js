@@ -6,6 +6,19 @@ console.log('[NexTrade] Loading main.js...');
 var USERS_KEY   = 'nt_users';
 var SESSION_KEY = 'nt_session';
 var API_BASE    = localStorage.getItem('nt_api_base') || 'https://nextrade-lending.onrender.com';
+// The API address is fixed to our own server (a changed value in localStorage must never redirect logins elsewhere).
+(function () {
+  var ok = /^https:\/\/(nextrade-lending\.onrender\.com|([a-z0-9-]+\.)?getnexttrade\.com)(\/|$)/i.test(API_BASE) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(API_BASE);
+  if (!ok) { API_BASE = 'https://nextrade-lending.onrender.com'; try { localStorage.removeItem('nt_api_base'); } catch (e) {} }
+})();
+// Escape any text that is put into innerHTML (user input, names, news titles, server data).
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"'`]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' }[c]; });
+}
+// Only http(s) links from external feeds are clickable.
+function safeUrl(u) { return /^https?:\/\//i.test(String(u || '')) ? escHtml(u) : '#'; }
+// A symbol that is placed inside an inline onclick="..." string: letters, digits and . - ^ = _ only.
+function cleanSym(s) { return String(s == null ? '' : s).replace(/[^A-Za-z0-9.\-^=_]/g, '').slice(0, 24); }
 
 function getUsers()     { return JSON.parse(localStorage.getItem(USERS_KEY)   || '[]'); }
 function getSession()   { return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); }
@@ -1019,10 +1032,10 @@ document.addEventListener('click', function(e) {
 })();
 
 // ============================================
-//   APP CONFIG  —  Twelve Data (https://twelvedata.com — חינמי, ללא proxy)
+//   APP CONFIG  —  Twelve Data runs ONLY through our own server (/td/...). The API key lives in the server's
+//   environment variables (TD_KEY on Render) and is never sent to, or stored in, the browser.
 // ============================================
-var TD_KEY  = 'c73725be3168443e88ac257aa9baa547';
-var TD_BASE = 'https://api.twelvedata.com';
+var TD_BASE = API_BASE + '/td';
 
 // ✓ כל המניות של בורסת תל אביב (ת"א)
 var DEFAULT_SYMBOLS = ['TEVA.TA', 'ELBIT.TA', 'BEZQ.TA', 'POLI.TA', 'LUMI.TA', 'AZRG.TA'];
@@ -1156,7 +1169,7 @@ async function fetchStockLogoAsync(sym) {
   if (logoCache[clean] !== undefined) return;
   logoCache[clean] = ''; // prevent double fetch
   try {
-    var r = await fetch('https://api.twelvedata.com/logo?symbol=' + encodeURIComponent(clean) + '&apikey=c73725be3168443e88ac257aa9baa547');
+    var r = await fetch(API_BASE + '/td/logo?symbol=' + encodeURIComponent(clean));
     var j = await r.json();
     var url = (j && j.url) ? j.url : '';
     logoCache[clean] = url;
@@ -1692,10 +1705,9 @@ function getHalfYearKey(dateStr) {
 }
 
 // ============================================
-//   TWELVE DATA FETCH  (CORS נתמך ישירות, ללא proxy)
+//   TWELVE DATA FETCH  (דרך השרת שלנו בלבד — המפתח לא מגיע לדפדפן)
 // ============================================
 async function tdFetch(endpoint, params) {
-  params.apikey = TD_KEY;
   var qs  = Object.keys(params).map(function(k) {
     return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]);
   }).join('&');
@@ -1793,13 +1805,14 @@ function extractJsonPayload(text) {
   }
 }
 
+// No third-party relay: market data comes from our own server (which fetches Yahoo). Public data only, no user data.
 async function fetchYahooProxyJson(url) {
   try {
-    var proxyUrl = 'https://r.jina.ai/http://' + url.replace(/^https?:\/\//, '');
-    var response = await fetch(proxyUrl);
+    var m = /\/chart\/([^?]+)\?interval=([^&]+)&range=([^&]+)/.exec(String(url));
+    if (!m) return null;
+    var response = await fetch(API_BASE + '/yahoo/chart?symbol=' + m[1] + '&interval=' + m[2] + '&range=' + m[3]);
     if (!response.ok) return null;
-    var text = await response.text();
-    return extractJsonPayload(text);
+    return await response.json();
   } catch (e) {
     return null;
   }
@@ -3137,8 +3150,8 @@ function renderCard(symbol, data) {
   var chgSign  = data.change >= 0 ? '+' : '';
   var name     = NAMES[symbol] || data.name || symbol;
   el.innerHTML =
-    '<div class="card-symbol">' + symbol + '</div>' +
-    '<div class="card-name">'   + name   + '</div>' +
+    '<div class="card-symbol">' + escHtml(symbol) + '</div>' +
+    '<div class="card-name">'   + escHtml(name)   + '</div>' +
     '<div class="card-price">'  + formatPrice(data.price, symbol) + '</div>' +
     '<div class="card-change '  + chgClass + '">' + chgSign + data.change.toFixed(2) + ' (' + chgSign + data.changePct.toFixed(2) + '%)</div>';
   if (symbol === currentSymbol) el.classList.add('active');
@@ -3180,8 +3193,8 @@ async function loadNews(symbol) {
       ? new Date(a.providerPublishTime * 1000).toLocaleDateString('he-IL')
       : '';
     return '<div class="news-item">' +
-      '<a href="' + (a.link || '#') + '" target="_blank" rel="noopener">' + (a.title || '') + '</a>' +
-      '<div class="news-meta">' + (a.publisher || 'Yahoo Finance') + '&nbsp;&nbsp;' + date + '</div>' +
+      '<a href="' + safeUrl(a.link) + '" target="_blank" rel="noopener noreferrer">' + escHtml(a.title || '') + '</a>' +
+      '<div class="news-meta">' + escHtml(a.publisher || 'Yahoo Finance') + '&nbsp;&nbsp;' + escHtml(date) + '</div>' +
       '</div>';
   }).join('');
 }
@@ -3272,27 +3285,28 @@ function renderWatchlist() {
     if (logoUrl === null) fetchStockLogoAsync(sym);
     var initials = shortSym.slice(0, 2).toUpperCase();
     var iconBg = (typeof smColor === 'function') ? smColor(shortSym) : '#2a3040';
-    var logoImg = '<img class="wl-logo" data-sym="' + shortSym + '" src="' + (logoUrl || '') + '"'
+    var logoImg = '<img class="wl-logo" data-sym="' + escHtml(shortSym) + '" src="' + escHtml(logoUrl || '') + '"'
       + (logoUrl ? '' : ' style="display:none"')
       + ' width="20" height="20" onerror="this.style.display=\'none\'">';
     var favCol = wlColorMap[sym] || '';
     var favStyle = favCol ? ('background:' + wlColorHex(favCol) + ';border-color:' + wlColorHex(favCol)) : '';
-    return '<li class="watch-item" onclick="selectSymbol(\'' + sym + '\')">'
-      + '<button class="watch-bookmark-dot" style="' + favStyle + '" title="סמן בצבע מועדפים" onclick="openColorPicker(event,\'' + sym + '\')"></button>'
+    var symA = cleanSym(sym);
+    return '<li class="watch-item" onclick="selectSymbol(\'' + symA + '\')">'
+      + '<button class="watch-bookmark-dot" style="' + favStyle + '" title="סמן בצבע מועדפים" onclick="openColorPicker(event,\'' + symA + '\')"></button>'
       + '<div class="watch-icon-wrap">'
-      + '<div class="watch-icon" style="background:' + iconBg + '">' + initials + '</div>'
+      + '<div class="watch-icon" style="background:' + iconBg + '">' + escHtml(initials) + '</div>'
       + logoImg
       + '<span class="watch-dot ' + cls + '" style="background:' + (cls === 'up' ? 'var(--green)' : cls === 'down' ? 'var(--red)' : 'var(--accent)') + '"></span>'
       + '</div>'
       + '<div class="watch-main">'
-      + '<span class="watch-sym">' + shortSym + '</span>'
-      + '<span class="watch-name">' + name + '</span>'
+      + '<span class="watch-sym">' + escHtml(shortSym) + '</span>'
+      + '<span class="watch-name">' + escHtml(name) + '</span>'
       + '</div>'
       + '<div class="watch-price-wrap">'
       + (priceText ? '<span class="watch-price">' + priceText + '</span>' : '')
       + (pct ? '<span class="watch-chg ' + cls + '">' + pct + '</span>' : '')
       + '</div>'
-      + '<button class="watch-remove-btn" title="מחק" onclick="removeFromWatchlist(event,\'' + sym + '\')">✕</button>'
+      + '<button class="watch-remove-btn" title="מחק" onclick="removeFromWatchlist(event,\'' + symA + '\')">✕</button>'
       + '</li>';
   }).join('');
   renderColorBar();
@@ -3372,9 +3386,9 @@ function renderPortfolio() {
     var sign = pnl >= 0 ? '+' : '';
     return '<li class="port-item">'
       + '<div style="display:flex;justify-content:space-between">'
-      + '<span class="port-sym">' + p.symbol + '</span>'
-      + '<button class="remove-btn" onclick="removeFromPortfolio(' + i + ')"></button></div>'
-      + '<span class="port-detail">' + p.shares + ' מניות @ ' + formatPrice(p.buyPrice) + '</span>'
+      + '<span class="port-sym">' + escHtml(p.symbol) + '</span>'
+      + '<button class="remove-btn" onclick="removeFromPortfolio(' + Number(i) + ')"></button></div>'
+      + '<span class="port-detail">' + escHtml(p.shares) + ' מניות @ ' + formatPrice(p.buyPrice) + '</span>'
       + '<span class="port-pnl ' + cls + '">' + sign + formatPrice(pnl) + ' (' + sign + pnlPct.toFixed(2) + '%)</span>'
       + '</li>';
   }).join('');
@@ -3384,7 +3398,7 @@ function renderPortfolio() {
 }
 
 async function addToPortfolio() {
-  var sym    = document.getElementById('portSymbol').value.trim().toUpperCase();
+  var sym    = cleanSym(document.getElementById('portSymbol').value.trim().toUpperCase());
   var shares = parseFloat(document.getElementById('portShares').value);
   var price  = parseFloat(document.getElementById('portPrice').value);
   if (!sym || !shares || !price) return;
@@ -3489,19 +3503,19 @@ function renderAlerts() {
     var triggered = checkAlert(a);
     return '<li class="watch-item">'
       + '<div style="flex:1;min-width:0">'
-      + '<span class="watch-sym">' + a.symbol + '</span>'
+      + '<span class="watch-sym">' + escHtml(a.symbol) + '</span>'
       + ' <span style="font-size:.72rem;color:var(--text-muted)">' + (a.condition === 'above' ? 'מעל' : 'מתחת') + ' ' + formatPrice(a.price) + '</span>'
-      + (a.email ? '<div style="font-size:.64rem;color:var(--text-muted);margin-top:.1rem">✉️ ' + a.email + '</div>' : '')
+      + (a.email ? '<div style="font-size:.64rem;color:var(--text-muted);margin-top:.1rem">✉️ ' + escHtml(a.email) + '</div>' : '')
       + (triggered ? ' <span style="font-size:.68rem;background:rgba(245,166,35,.15);color:#f5a623;padding:.1rem .4rem;border-radius:4px;font-weight:700">הופעל</span>' : '')
       + '</div>'
-      + '<button class="watch-remove-btn" onclick="removeAlert(' + i + ')" style="visibility:visible">✕</button>'
+      + '<button class="watch-remove-btn" onclick="removeAlert(' + Number(i) + ')" style="visibility:visible">✕</button>'
       + '</li>';
   }).join('');
   drawAlertLines();
 }
 
 function addAlert() {
-  var sym   = document.getElementById('alertSymbol').value.trim().toUpperCase();
+  var sym   = cleanSym(document.getElementById('alertSymbol').value.trim().toUpperCase());
   var cond  = document.getElementById('alertCondition').value;
   var price = parseFloat(document.getElementById('alertPrice').value);
   var email = (document.getElementById('alertEmail').value || '').trim().toLowerCase();
@@ -3871,13 +3885,13 @@ function renderMSymList() {
     var logoUrl = (typeof getStockLogo === 'function') ? getStockLogo(sym) : null;
     var initials = shortSym.slice(0, 2).toUpperCase();
     var iconBg = (typeof smColor === 'function') ? smColor(shortSym) : '#2a3040';
-    var icoStyle = logoUrl ? ('background-image:url(' + logoUrl + ');background-color:' + iconBg) : ('background-color:' + iconBg);
-    var icoInner = logoUrl ? '' : initials;
+    var icoStyle = logoUrl ? ('background-image:url(' + encodeURI(String(logoUrl)).replace(/[()'"`]/g, '') + ');background-color:' + iconBg) : ('background-color:' + iconBg);
+    var icoInner = logoUrl ? '' : escHtml(initials);
     var active = (sym === currentSymbol) ? ' active' : '';
-    return '<div class="m-sym-row' + active + '" onclick="selectSymbolFromSheet(\'' + sym + '\')">'
+    return '<div class="m-sym-row' + active + '" onclick="selectSymbolFromSheet(\'' + cleanSym(sym) + '\')">'
       + '<div class="m-row-ico" style="' + icoStyle + '">' + icoInner + '</div>'
-      + '<div class="m-row-main"><span class="m-row-sym">' + shortSym + '</span>'
-      + '<span class="m-row-name">' + name + '</span></div>'
+      + '<div class="m-row-main"><span class="m-row-sym">' + escHtml(shortSym) + '</span>'
+      + '<span class="m-row-name">' + escHtml(name) + '</span></div>'
       + '<div style="text-align:left"><div class="m-row-price">' + priceText + '</div>'
       + (pct ? '<div class="m-row-chg ' + cls + '">' + pct + '</div>' : '') + '</div>'
       + '</div>';
@@ -4635,9 +4649,9 @@ var SCANNER_SYMS = (typeof ALL_SCANNER_SYMBOLS !== 'undefined') ? ALL_SCANNER_SY
 
     if (!matches.length) { closeDD(); return; }
     dd.innerHTML = matches.map(function(m) {
-      return '<div class="sd-item" data-sym="' + m.sym + '">'
-        + '<span class="sd-sym">' + m.short + '</span>'
-        + '<span class="sd-name">' + m.name + '</span>'
+      return '<div class="sd-item" data-sym="' + escHtml(m.sym) + '">'
+        + '<span class="sd-sym">' + escHtml(m.short) + '</span>'
+        + '<span class="sd-name">' + escHtml(m.name) + '</span>'
         + '</div>';
     }).join('');
     dd.querySelectorAll('.sd-item').forEach(function(el) {
@@ -4784,7 +4798,7 @@ function smRender(q, fromRemote) {
     pending = _smRemote.busy;
   } else if (q && q.length >= 2) pending = true;
   if (!items.length) {
-    body.innerHTML = '<div class="sm-empty">' + (q ? (pending ? 'מחפש "' + q + '"…' : 'לא נמצאו תוצאות עבור "' + q + '"') : 'אין פריטים') + '</div>';
+    body.innerHTML = '<div class="sm-empty">' + (q ? (pending ? 'מחפש "' + escHtml(q) + '"…' : 'לא נמצאו תוצאות עבור "' + escHtml(q) + '"') : 'אין פריטים') + '</div>';
     return;
   }
   var wl = watchlist || [];
@@ -4800,16 +4814,16 @@ function smRender(q, fromRemote) {
       : '';
     return '<div class="sm-item">'
       + flagHtml
-      + '<div class="sm-icon" style="background:' + bgCol + '" onclick="smPick(\'' + it.sym + '\')">' + initials + '</div>'
-      + '<div class="sm-item-main" onclick="smPick(\'' + it.sym + '\')">'
-      + '<div class="sm-sym-row"><span class="sm-sym">' + it.short + '</span></div>'
-      + '<span class="sm-name">' + it.name + '</span>'
+      + '<div class="sm-icon" style="background:' + bgCol + '" onclick="smPick(\'' + cleanSym(it.sym) + '\')">' + escHtml(initials) + '</div>'
+      + '<div class="sm-item-main" onclick="smPick(\'' + cleanSym(it.sym) + '\')">'
+      + '<div class="sm-sym-row"><span class="sm-sym">' + escHtml(it.short) + '</span></div>'
+      + '<span class="sm-name">' + escHtml(it.name) + '</span>'
       + '</div>'
       + '<div class="sm-meta">'
-      + '<div class="sm-meta-badges"><span class="sm-meta-type">' + typeLabel + '</span>' + (exchLabel ? '<span class="sm-meta-exch">' + exchLabel + '</span>' : '') + '</div>'
-      + (exchLabel ? '<span class="sm-exch-dot">' + exchLabel.slice(0,1) + '</span>' : '')
+      + '<div class="sm-meta-badges"><span class="sm-meta-type">' + escHtml(typeLabel) + '</span>' + (exchLabel ? '<span class="sm-meta-exch">' + escHtml(exchLabel) + '</span>' : '') + '</div>'
+      + (exchLabel ? '<span class="sm-exch-dot">' + escHtml(exchLabel.slice(0,1)) + '</span>' : '')
       + '</div>'
-      + '<button class="sm-wl-btn' + (inWL ? ' added' : '') + '" data-sym="' + it.sym + '" onclick="smToggleWL(this,\'' + it.sym + '\')">'
+      + '<button class="sm-wl-btn' + (inWL ? ' added' : '') + '" data-sym="' + escHtml(it.sym) + '" onclick="smToggleWL(this,\'' + cleanSym(it.sym) + '\')">'
       + (inWL ? '✓' : '+') + '</button>'
       + '</div>';
   }).join('');
@@ -4995,7 +5009,7 @@ function portAddStock() {
   var fee      = parseFloat(feeEl.value)    || 0;
   if (!rawSym || shares <= 0) return;
 
-  var sym = rawSym;
+  var sym = cleanSym(rawSym);
   var tradeNum = portHoldings.length > 0 ? Math.max.apply(null, portHoldings.map(function(h){return h.num||0})) + 1 : 1;
   portHoldings.push({ num: tradeNum, sym: sym, dir: dir, shares: shares, entry: entry, tp: tp, sl: sl, fee: fee });
   savePortfolio();
@@ -5066,9 +5080,9 @@ function renderPortPage() {
 
     var cells = {
       num: '<td>' + (h.num || idx+1) + '</td>',
-      sym: '<td style="font-weight:800;cursor:pointer" onclick="(function(){closePortPage();selectSymbol(\'' + h.sym + '\');})()">' + h.sym.replace('.TA','') + '</td>',
+      sym: '<td style="font-weight:800;cursor:pointer" onclick="(function(){closePortPage();selectSymbol(\'' + cleanSym(h.sym) + '\');})()">' + escHtml(h.sym.replace('.TA','')) + '</td>',
       dir: '<td class="' + dirCls + '">' + (h.dir === 'long' ? 'Long' : 'Short') + '</td>',
-      qty: '<td ondblclick="portEditField(' + idx + ',\'shares\')">' + h.shares + '</td>',
+      qty: '<td ondblclick="portEditField(' + idx + ',\'shares\')">' + escHtml(h.shares) + '</td>',
       entry: '<td ondblclick="portEditField(' + idx + ',\'entry\')">' + (h.entry ? curr + h.entry.toFixed(2) : '—') + '</td>',
       tp: '<td ondblclick="portEditField(' + idx + ',\'tp\')">' + (h.tp ? curr + h.tp.toFixed(2) : '—') + '</td>',
       sl: '<td ondblclick="portEditField(' + idx + ',\'sl\')">' + (h.sl ? curr + h.sl.toFixed(2) : '—') + '</td>',

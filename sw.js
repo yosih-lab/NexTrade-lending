@@ -1,5 +1,5 @@
 // NexTrade Service Worker — PWA offline support
-var CACHE = 'nextrade-v165';
+var CACHE = 'nextrade-v166';
 var STATIC = [
   '/',
   '/index.html',
@@ -16,8 +16,9 @@ var STATIC = [
   '/manifest.json',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
-  'https://fonts.googleapis.com/css2?family=Heebo:wght@300;400;600;700;800;900&display=swap',
-  'https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js'
+  'https://fonts.googleapis.com/css2?family=Heebo:wght@300;400;600;700;800;900&display=swap'
+  // (the chart library from unpkg is NOT pre-cached: the page loads it with an integrity check, which needs a normal
+  //  CORS response. The cache-first handler below stores it correctly on first use.)
 ];
 
 // App files that should always be fetched from network first

@@ -203,11 +203,11 @@
 
   // ---------- server signal feed (authoritative, plan-enforced) ----------
   function apiBase() {
-    try {
-      return (typeof window.API_BASE === 'string' && window.API_BASE) ||
-             localStorage.getItem('nt_api_base') ||
-             'https://nextrade-lending.onrender.com';
-    } catch (e) { return 'https://nextrade-lending.onrender.com'; }
+    var v = '';
+    try { v = (typeof window.API_BASE === 'string' && window.API_BASE) || localStorage.getItem('nt_api_base') || ''; } catch (e) {}
+    // only our own server (or localhost for development) - a tampered setting must never redirect logins or data elsewhere
+    return (/^https:\/\/(nextrade-lending\.onrender\.com|([a-z0-9-]+\.)?getnexttrade\.com)\/?$/i.test(v) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/i.test(v))
+      ? v.replace(/\/$/, '') : 'https://nextrade-lending.onrender.com';
   }
   function authToken() { try { return localStorage.getItem('nt_token'); } catch (e) { return null; } }
   function loadServerCache() {
@@ -1108,7 +1108,7 @@
           (isNewSig(s) ? ' <span class="sr-new">חדש</span>' : '') +
           (s.trendType ? ' ' + trendChip(s) : '') +
           (earn && earn.days >= 0 && canUse('earnings') ? ' <span class="sig-setup earn' + (earn.days <= 14 ? ' soon' : '') + '">📅 דוחות בעוד ' + earn.days + ' ימים</span>' : '') + '</div>' +
-        '<div class="sig-name">' + s.name + ' · ' + ageTxt(s.ts) + '</div></div>' +
+        '<div class="sig-name">' + esc(s.name) + ' · ' + ageTxt(s.ts) + '</div></div>' +
         '<div class="sig-head-right">' +
           adminDelBtn(s) +
           '<button class="sig-fav ' + (fav ? 'on' : '') + '" title="קבל התראה על מניה זו" onclick="NTSignals.toggleFav(\'' + s.sym + '\')">' + (fav ? '★' : '☆') + '</button>' +

@@ -1,6 +1,8 @@
 <!DOCTYPE html>
 <html lang="he" dir="rtl" translate="no">
 <head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' https://nextrade-lending.onrender.com https://query1.finance.yahoo.com https://query2.finance.yahoo.com https://api.emailjs.com https://formspree.io http://localhost:* http://127.0.0.1:*; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self' https://formspree.io">
+<script>if(top!==self){document.documentElement.style.display="none";try{top.location=self.location;}catch(e){}}</script>
 <script>if(location.hostname==='www.getnexttrade.com'){location.href='https://getnexttrade.com'+location.pathname+location.search+location.hash;}</script>
 <script>
 /* HOME GATE: every new browser tab / re-open and every logout starts at home.html. The home page's button sets
@@ -53,9 +55,8 @@
   <meta property="og:image" content="/icons/icon-512.png" />
   <meta property="og:url" content="https://getnexttrade.com" />
 
-  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"></script>
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js" integrity="sha384-OK7vELvjHdhUFi31JYioPIcRHTROLdcDa6ZsNWgvgLaKj+9JqhU0Ad8g4wz3CXjA" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4.4.1/dist/email.min.js" integrity="sha384-SALc35EccAf6RzGw4iNsyj7kTPr33K7RoGzYu+7heZhT8s0GZouafRiCg1qy44AS" crossorigin="anonymous"></script>
   <link href="https://fonts.googleapis.com/css2?family=Heebo:wght@300;400;500;600;700&family=Frank+Ruhl+Libre:wght@700;900&display=swap" rel="stylesheet" />
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -3952,11 +3953,11 @@
 <script src="scanner-symbols.js?v=20261024a"></script>
 <script src="scanner-engine.js?v=20261209a"></script>
 <script src="plan.js?v=20261019g"></script>
-<script src="main.js?v=20261208a"></script>
+<script src="main.js?v=20261210a"></script>
 <script src="stockpanel.js?v=20261122a"></script>
 <script src="drawing.js?v=20261019b"></script>
 <script src="features.js?v=20261018j"></script>
-<script src="signals.js?v=20261209a"></script>
+<script src="signals.js?v=20261210a"></script>
 <script src="plan-overlay.js?v=20261204a"></script>
 
 <!-- CHART SETTINGS MODAL (opened from the right-click "Settings..." menu item) -->
