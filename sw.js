@@ -1,5 +1,5 @@
 // NexTrade Service Worker — PWA offline support
-var CACHE = 'nextrade-v166';
+var CACHE = 'nextrade-v167';
 var STATIC = [
   '/',
   '/index.html',
@@ -70,7 +70,7 @@ self.addEventListener('notificationclick', function(e) {
   e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function(list) {
     for (var i = 0; i < list.length; i++) {
       var c = list[i];
-      if ('focus' in c) { c.postMessage({ type: 'nt-open-signals' }); return c.focus(); }
+      if ('focus' in c) { c.postMessage({ type: 'nt-open-signals', tab: /[?&]tab=trades\b/.test(target) ? 'trades' : 'signals' }); return c.focus(); }
     }
     return self.clients.openWindow ? self.clients.openWindow(target) : null;
   }));

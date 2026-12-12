@@ -18,7 +18,7 @@ const app     = express();
 // ("Exited with status 1"). They are logged with the full stack instead, so the cause is visible in the Render logs.
 // Errors during start-up (before the port is open) still exit, so a really broken deploy is not hidden.
 let _listening = false;
-const SERVER_BUILD = '20261210a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
+const SERVER_BUILD = '20261213a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
 console.log('[NexTrade] build ' + SERVER_BUILD);
 process.on('unhandledRejection', (reason) => {
   console.error('[CRASH-GUARD] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
@@ -647,6 +647,10 @@ async function seedAndStart() {
   // the universe in rotating chunks on a schedule (also woken on-demand by /api/signals).
   if (NTScanner) {
     await loadSignalsFromDB();
+    await loadAuto();
+    setTimeout(() => { trackAutoTrades().catch(() => {}); }, 30000);
+    setInterval(() => { trackAutoTrades().catch(e => console.error('[Auto] track:', e.message)); }, TRACK_CYCLE_MS);
+    setInterval(() => { autoTick().catch(e => console.error('[Auto] tick:', e.message)); }, 60 * 1000);
     await loadUsUniverse();
     setInterval(() => { loadUsUniverse().catch(() => {}); }, 24 * 3600 * 1000);
     setTimeout(() => { scanSignalsChunk().catch(e => console.error('[Signals] first scan:', e.message)); }, 8000);
@@ -899,7 +903,10 @@ app.put('/api/watchlist', requireAuth, async (req, res) => {
     if (typeof s === 'string' && s.length > 0 && s.length <= 24 && !seen[s]) { seen[s] = 1; clean.push(s); }
   }
   try {
-    const prev = normWl(await getWatchlist(req.user.id));
+    const prevRaw = await getWatchlist(req.user.id);
+    // a failed read must never turn into a write: it would erase the saved state (including the phone-push subscription)
+    if (prevRaw === null) return res.status(503).json({ error: 'המידע אינו זמין כרגע' });
+    const prev = normWl(prevRaw);
     const body = req.body || {};
     const cleanMap = (m, maxLen) => {
       const out = {};
@@ -1002,7 +1009,9 @@ const VAPID_FILE = path.join(__dirname, 'vapid.json');
 async function loadVapid() {
   if (supabase) {
     const { data, error } = await supabase.from('signals').select('payload').eq('key', '__vapid__').maybeSingle();
-    if (!error && data && data.payload && data.payload.pub && data.payload.priv) return data.payload;
+    // a read error must not look like "nothing saved": new keys would replace the saved ones and silently kill every subscription
+    if (error) throw new Error('VAPID read failed: ' + error.message);
+    if (data && data.payload && data.payload.pub && data.payload.priv) return data.payload;
     return null;
   }
   try { return JSON.parse(fs.readFileSync(VAPID_FILE, 'utf8')); } catch (e) { return null; }
@@ -1019,7 +1028,7 @@ async function loadPushSubs() {
   let rows = [];
   if (supabase) {
     const { data, error } = await supabase.from('watchlists').select('user_id, symbols');
-    if (error) { console.error('[Push] load subs error:', error.message); return; }
+    if (error) { console.error('[Push] load subs error:', error.message); throw new Error('subscribers load failed'); }
     rows = (data || []).map(r => ({ id: r.user_id, v: r.symbols }));
   } else {
     const map = loadWlMem();
@@ -1031,8 +1040,9 @@ async function loadPushSubs() {
   });
   console.log('[Push] subscribers loaded:', _pushSubs.size);
 }
-async function initPush() {
+async function initPush(attempt) {
   if (!webpush) return;
+  attempt = attempt || 1;
   try {
     let pub = process.env.VAPID_PUBLIC_KEY, priv = process.env.VAPID_PRIVATE_KEY;
     if (!pub || !priv) {
@@ -1045,7 +1055,10 @@ async function initPush() {
     _pushOnlyAfter = Date.now() + 60 * 1000;
     await loadPushSubs();
     console.log('[NexTrade] ✓ Web push ready');
-  } catch (e) { console.error('[Push] init failed:', e.message); }
+  } catch (e) {
+    console.error('[Push] init failed (attempt ' + attempt + '):', e.message);
+    if (attempt < 6) setTimeout(() => { initPush(attempt + 1).catch(() => {}); }, 15000 * attempt);
+  }
 }
 // Persist one user's subscription list in their state row and mirror it in memory.
 async function setUserPushSubs(userId, fn) {
@@ -1676,6 +1689,8 @@ async function scanSignalsChunk() {
           const openPrior = Object.keys(_sigByKey).map(k => _sigByKey[k]).find(o => o && o.sym === sym && isTrackedOpen(o) && !o.planOnly && o.direction === 'long' && o.entry != null && o.stop != null);
           const a = NTScanner.analyze(bars, { symbol: sym, name: sym.replace('.TA', ''), curr: sym.endsWith('.TA') ? '₪' : '$',
             prior: openPrior ? { dir: 'long', entry: openPrior.entry, stop: openPrior.stop } : null });
+          // shadow portfolio: free-hand decision on every analysed US stock (never lets a failure break the scan)
+          try { await autoShadowConsider(sym, bars, a, price); } catch (e) { console.error('[Auto] shadow error', sym, e.message); }
           if (openPrior && a && a.disq && a.disq.indexOf('resistance_ahead') !== -1) {
             Object.keys(_sigByKey).forEach(k => { const o = _sigByKey[k]; if (o && o.sym === sym && isTrackedOpen(o) && !o.planOnly) delete _sigByKey[k]; });
           }
@@ -1756,7 +1771,11 @@ async function scanSignalsChunk() {
     pruneSignals();
     _lastSigScan = Date.now();
     // phone push for every NEW entry signal that survived pruning
-    newEntries.forEach(s => { if (_sigByKey[s.key]) pushNewEntry(_sigByKey[s.key]).catch(e => console.error('[Push] send error:', e.message)); });
+    newEntries.forEach(s => {
+      if (!_sigByKey[s.key]) return;
+      pushNewEntry(_sigByKey[s.key]).catch(e => console.error('[Push] send error:', e.message));
+      try { autoPaperOpen(_sigByKey[s.key]); } catch (e) { console.error('[Auto] paper error', e.message); }
+    });
     if (added) console.log('[Signals] +' + added + ' new · total', _sigStore.length, '· offset', _scanOffset);
     // persist every cycle (updates, upgrades AND removals), so a restart restores exactly the board the user was looking at
     if (supabase) { persistSignals().catch(() => {}); }
@@ -2662,6 +2681,185 @@ app.get('/api/stock/details', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');   // never let the browser cache an error
     res.status(502).json({ error: 'upstream error' });
   }
+});
+
+// ── AUTO TRADING (admin only) ──────────────────────────────────────────────────
+// Two simulated 100,000$ portfolios run on the server (see autotrade.js): "paper" mirrors every published entry signal,
+// "shadow" decides on its own from many indicators. Nothing here ever places a real order.
+let AutoTrade = null;
+try { AutoTrade = require('./autotrade.js'); } catch (e) { console.error('[Auto] could not load autotrade.js:', e.message); }
+const AUTO_FILE = path.join(__dirname, 'auto-state.json');
+const _autoSaveT = {};
+const autoEngine = AutoTrade ? AutoTrade.createEngine({ onChange: (mode) => scheduleAutoSave(mode) }) : null;
+const SHADOW_MIN_SCORE = parseInt(process.env.SHADOW_MIN_SCORE || '60', 10);
+const SHADOW_COOLDOWN_MS = 7 * 24 * 3600 * 1000;
+const AUTO_SUMMARY_MIN = 23 * 60 + 15;   // daily summary push at 23:15 Israel time, Mon–Fri
+
+function scheduleAutoSave(mode) {
+  clearTimeout(_autoSaveT[mode]);
+  _autoSaveT[mode] = setTimeout(() => { saveAuto(mode).catch(e => console.error('[Auto] save error:', e.message)); }, 4000);
+}
+async function saveAuto(mode) {
+  if (!autoEngine) return;
+  const st = autoEngine.exportMode(mode);
+  if (supabase) {
+    const key = '__auto_' + mode + '__';
+    const { error } = await supabase.from('signals').upsert({ key: key, ts: 0, sym: '__auto__', payload: { key: key, state: st } }, { onConflict: 'key' });
+    if (error) console.error('[Auto] DB save error:', error.message);
+    return;
+  }
+  let all = {};
+  try { all = JSON.parse(fs.readFileSync(AUTO_FILE, 'utf8')); } catch (e) { all = {}; }
+  all[mode] = st;
+  try { fs.writeFileSync(AUTO_FILE, JSON.stringify(all)); } catch (e) {}
+}
+async function loadAuto() {
+  if (!autoEngine) return;
+  try {
+    if (supabase) {
+      const { data, error } = await supabase.from('signals').select('key,payload').in('key', ['__auto_paper__', '__auto_shadow__']);
+      if (error) { console.error('[Auto] DB load error:', error.message); return; }
+      (data || []).forEach(r => { if (r.payload && r.payload.state) autoEngine.load(r.key === '__auto_paper__' ? 'paper' : 'shadow', r.payload.state); });
+    } else {
+      let all = {}; try { all = JSON.parse(fs.readFileSync(AUTO_FILE, 'utf8')); } catch (e) {}
+      AutoTrade.MODES.forEach(m => { if (all[m]) autoEngine.load(m, all[m]); });
+    }
+    console.log('[Auto] loaded — paper:', autoEngine.state.paper.trades.length, 'trades · shadow:', autoEngine.state.shadow.trades.length, 'trades');
+  } catch (e) { console.error('[Auto] load exception:', e.message); }
+}
+const autoUsStock = (sym) => !!sym && !/\.TA$/i.test(sym) && !isIndexSym(sym) && !/=[FX]$|-USD$|^\^/.test(sym);
+
+// PAPER: every NEW published entry signal opens a position at the signal's own entry / stop / target.
+function autoPaperOpen(sig) {
+  if (!autoEngine || !sig || !autoUsStock(sig.sym) || !sig.tracked || sig.planOnly) return;
+  const t = autoEngine.openTrade('paper', {
+    sym: sig.sym, dir: sig.direction, entry: sig.entry, stop: sig.stop, target: sig.target,
+    setup: sig.setup, setupHe: SETUP_HE[sig.setup] || sig.setup, source: 'signal', kind: 'confirmed',
+    why: ['נפתח אוטומטית: איתות כניסה מאושר של הסורק (' + (SETUP_HE[sig.setup] || sig.setup) + ')'], now: Date.now()
+  });
+  if (t) console.log('[Auto] PAPER open', t.sym, t.dir, 'entry', t.entry, 'stop', t.stop, 'target', t.target, 'shares', t.shares);
+}
+
+// SHADOW: free-hand decision. Weekly RSI / MACD / ADX / volume / relative strength vs S&P 500 / a quick back-test of the
+// scanner setups on this very stock / the shadow's own results per setup → one score. Needs score >= SHADOW_MIN_SCORE and
+// a reward of at least 1:2 measured from the REAL fill price.
+const _btCache = new Map();   // sym|dir -> { day, bt }
+let _spx = { ts: 0, ret13: null };
+async function spxRet13() {
+  if (Date.now() - _spx.ts < 6 * 3600e3) return _spx.ret13;
+  try {
+    const b = barsFromYahoo(await fetchYahoo('^GSPC', '1wk', '2y')), n = b.length;
+    _spx = { ts: Date.now(), ret13: n > 14 ? b[n - 1].close / b[n - 14].close - 1 : null };
+  } catch (e) { _spx.ts = Date.now() - 5 * 3600e3; }
+  return _spx.ret13;
+}
+async function autoShadowConsider(sym, bars, a, price) {
+  if (!autoEngine || !NTScanner || autoEngine.state.shadow.frozen || !autoUsStock(sym)) return;
+  const cand = AutoTrade.extractCandidate(a, price);
+  if (!cand) return;
+  const dayKey = autoEngine.dayKeyIL(Date.now());
+  let earn = null; try { earn = await fetchEarningsDate(sym); } catch (e) {}
+  if (inEarnBlackout(earn)) return;
+  const ind = AutoTrade.computeIndicators(bars);
+  const spx = ind.ret13 != null ? await spxRet13() : null;
+  const rsDiff = (ind.ret13 != null && spx != null) ? ind.ret13 - spx : null;
+  const own = autoEngine.ownSetupStat('shadow', cand.setup, cand.dir);
+  if (AutoTrade.shadowScore(cand, ind, rsDiff, null, own).score < 35) return;      // not worth the back-test
+  const ck = sym + '|' + cand.dir;
+  let bt = (_btCache.get(ck) || {}).day === dayKey ? _btCache.get(ck).bt : null;
+  if (!bt) { bt = AutoTrade.backtestSymbol(bars, NTScanner.analyze, cand.dir); _btCache.set(ck, { day: dayKey, bt: bt }); if (_btCache.size > 600) _btCache.delete(_btCache.keys().next().value); }
+  let c = cand, res = AutoTrade.shadowScore(c, ind, rsDiff, bt, own);
+  // high conviction: take the tighter-stop variant when the scanner offers one (same 1000$ risk, more shares, farther target)
+  if (res.score >= 70 && cand.aggr && cand.aggr.stop != null && cand.aggr.target != null) {
+    const c2 = Object.assign({}, cand, { stop: cand.aggr.stop, target: cand.aggr.target });
+    const r2 = AutoTrade.shadowScore(c2, ind, rsDiff, bt, own);
+    if (r2.rr >= 2 && r2.score >= res.score) { c = c2; res = r2; res.why.push('סטופ קצר (אגרסיבי) כי הביטחון גבוה'); }
+  }
+  if (res.score < SHADOW_MIN_SCORE || res.rr < 2) return;
+  const t = autoEngine.openTrade('shadow', {
+    sym: sym, dir: c.dir, entry: c.entry, stop: c.stop, target: c.target, setup: c.setup,
+    setupHe: c.setup === 'supply_zone' ? 'אזור קונים שנפרץ' : (SETUP_HE[c.setup] || c.setup), kind: c.kind, source: 'shadow',
+    score: res.score, why: res.why, minRR: 2, cooldownMs: SHADOW_COOLDOWN_MS, now: Date.now()
+  });
+  if (t) console.log('[Auto] SHADOW open', t.sym, t.dir, 'score', res.score, 'entry', t.entry, 'stop', t.stop, 'target', t.target, 'shares', t.shares);
+}
+
+// every minute: live prices of the open simulated positions → stop / target
+let _autoTrackBusy = false;
+async function trackAutoTrades() {
+  if (!autoEngine || _autoTrackBusy || isWeekendIL()) return;
+  const syms = autoEngine.openSymbols();
+  if (!syms.length) return;
+  _autoTrackBusy = true;
+  try {
+    const px = {};
+    for (let i = 0; i < syms.length; i += 5) {
+      await Promise.all(syms.slice(i, i + 5).map(async (sym) => {
+        try {
+          const j = await fetchYahoo(sym, '1m', '1d');
+          const m = j && j.chart && j.chart.result && j.chart.result[0] && j.chart.result[0].meta;
+          if (m && typeof m.regularMarketPrice === 'number' && isFinite(m.regularMarketPrice)) px[sym] = m.regularMarketPrice;
+        } catch (e) { /* keep the last known price */ }
+      }));
+    }
+    autoEngine.mark(px, Date.now()).forEach(c => console.log('[Auto] ' + c.mode.toUpperCase() + ' close', c.trade.sym, c.trade.exitType, 'pnl', c.trade.pnl));
+  } finally { _autoTrackBusy = false; }
+}
+
+// daily summary push (admin devices only)
+function nowIL() {
+  const p = {};
+  new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date()).forEach(x => { p[x.type] = x.value; });
+  return { wd: p.weekday, min: (parseInt(p.hour, 10) % 24) * 60 + parseInt(p.minute, 10) };
+}
+async function sendAutoSummary() {
+  if (!autoEngine || !_pushReady) return 0;
+  const body = autoEngine.dailyText(Date.now());
+  const payload = { title: 'NexTrade · סיכום מסחר אוטומטי', body: body, tag: 'auto-summary', url: '/index.html?from=home&tab=trades' };
+  let sent = 0;
+  for (const [uid, list] of Array.from(_pushSubs.entries())) {
+    try {
+      const u = await getUserById(uid);
+      if (u && u.role === 'admin') sent += await pushToSubs(uid, list, payload);
+    } catch (e) { console.error('[Auto] summary push error:', e.message); }
+  }
+  return sent;
+}
+async function autoTick() {
+  if (!autoEngine) return;
+  const t = nowIL();
+  if (t.wd === 'Sat' || t.wd === 'Sun' || t.min < AUTO_SUMMARY_MIN) return;
+  const day = autoEngine.dayKeyIL(Date.now());
+  const m = autoEngine.state;
+  if (m.paper.lastSummaryDay === day && m.shadow.lastSummaryDay === day) return;
+  m.paper.lastSummaryDay = day; m.shadow.lastSummaryDay = day;     // mark first: a crash must never send it twice
+  scheduleAutoSave('paper'); scheduleAutoSave('shadow');
+  const n = await sendAutoSummary();
+  console.log('[Auto] daily summary sent to', n, 'device(s)');
+}
+
+// admin API
+app.get('/api/auto/state', requireAdmin, (req, res) => {
+  if (!autoEngine) return res.status(503).json({ error: 'המסחר האוטומטי אינו זמין' });
+  res.setHeader('Cache-Control', 'no-store');
+  const now = Date.now();
+  res.json({ ok: true, now: now, minScore: SHADOW_MIN_SCORE, modes: { paper: autoEngine.clientState('paper', now), shadow: autoEngine.clientState('shadow', now) } });
+});
+app.post('/api/auto/freeze', requireAdmin, (req, res) => {
+  const b = req.body || {};
+  if (!autoEngine || !AutoTrade.MODES.includes(b.mode)) return res.status(400).json({ error: 'מצב לא תקין' });
+  autoEngine.setFrozen(b.mode, b.frozen === true);
+  res.json({ ok: true, frozen: autoEngine.state[b.mode].frozen });
+});
+app.post('/api/auto/reset', requireAdmin, (req, res) => {
+  const b = req.body || {};
+  if (!autoEngine || !AutoTrade.MODES.includes(b.mode) || b.confirm !== true) return res.status(400).json({ error: 'נדרש אישור' });
+  autoEngine.reset(b.mode);
+  res.json({ ok: true });
+});
+app.post('/api/auto/summary-test', requireAdmin, async (req, res) => {
+  const n = await sendAutoSummary();
+  res.json({ ok: true, sent: n });
 });
 
 // ── ERROR HANDLER (last) ───────────────────────────────────────────

@@ -560,7 +560,17 @@
 
   // ---------- phone push notifications (Web Push) for every new entry signal ----------
   var PUSH_OK = !!(window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window);
-  var _push = { on: false, busy: false, msg: '' };
+  var _push = { on: false, srv: false, busy: false, syncing: false, msg: '' };
+  var PUSH_FLAG = 'nt_push_on';
+  function pushFlag() { try { return localStorage.getItem(PUSH_FLAG) === '1'; } catch (e) { return false; } }
+  function setPushFlag(v) { try { if (v) localStorage.setItem(PUSH_FLAG, '1'); else localStorage.removeItem(PUSH_FLAG); } catch (e) {} }
+  // the bell must look "on" from the first paint after a reload — it must not wait for (or depend on) a server round-trip
+  try { _push.on = pushFlag() && !(localStorage.getItem('nt_push_off') === '1') && typeof Notification !== 'undefined' && Notification.permission === 'granted'; } catch (e) {}
+  function u8ToB64Url(buf) {
+    var u = new Uint8Array(buf), s = '';
+    for (var i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
   function b64ToU8(b64) {
     var pad = '='.repeat((4 - b64.length % 4) % 4), s = (b64 + pad).replace(/-/g, '+').replace(/_/g, '/'), raw = atob(s), out = new Uint8Array(raw.length);
     for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
@@ -578,39 +588,66 @@
   function pushOff() { try { return localStorage.getItem('nt_push_off') === '1'; } catch (e) { return false; } }
   function setPushOff(v) { try { if (v) localStorage.setItem('nt_push_off', '1'); else localStorage.removeItem('nt_push_off'); } catch (e) {} }
   // Make sure this browser's subscription is known to the server for the logged-in account (idempotent).
+  // The bell reflects THIS DEVICE (permission + a live browser subscription); the server round-trip only runs in the
+  // background and is retried when it fails, so a cold or restarting server never switches the bell off.
+  var _pushRetry = { n: 0, t: null };
+  function pushRetryLater() {
+    if (_pushRetry.n >= 5 || !authToken()) return;
+    var d = [5, 15, 45, 120, 300][_pushRetry.n++] * 1000;
+    clearTimeout(_pushRetry.t);
+    _pushRetry.t = setTimeout(function () { pushSync(!pushOff()).then(function () { try { render(); } catch (e) {} }); }, d);
+  }
+  function pushSubscribeFresh(reg, key) { return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(key) }); }
   function pushSync(createIfGranted) {
-    if (!PUSH_OK || !authToken() || Notification.permission !== 'granted') return Promise.resolve();
+    if (!PUSH_OK || !authToken() || Notification.permission !== 'granted' || _push.syncing) return Promise.resolve();
+    _push.syncing = true;
+    var failed = false;
     return pushRegistration().then(function (reg) {
       return reg.pushManager.getSubscription().then(function (sub) {
-        if (sub) return sub;
-        if (!createIfGranted) return null;
+        if (!sub && !createIfGranted) return null;
         return pushApi('/api/push/key').then(function (k) {
-          if (!k.data || !k.data.key) return null;
-          return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(k.data.key) });
+          if (!k.data || !k.data.key) { failed = true; return sub; }   // server not ready — keep what the device has, retry later
+          if (!sub) return pushSubscribeFresh(reg, k.data.key);
+          var cur = sub.options && sub.options.applicationServerKey;
+          // the server's key changed (e.g. regenerated): the old subscription can never receive anything → renew it
+          if (cur && u8ToB64Url(cur) !== k.data.key) return sub.unsubscribe().then(function () { return pushSubscribeFresh(reg, k.data.key); });
+          return sub;
         });
       });
     }).then(function (sub) {
-      if (!sub) { _push.on = false; return; }
-      return pushApi('/api/push/subscribe', 'POST', { subscription: sub.toJSON() }).then(function (r) { _push.on = !!(r.data && r.data.ok); });
-    }).catch(function () {});
+      if (!sub) { _push.on = false; _push.srv = false; setPushFlag(false); return; }
+      if (!pushOff()) { _push.on = true; setPushFlag(true); }
+      return pushApi('/api/push/subscribe', 'POST', { subscription: sub.toJSON() }).then(function (r) {
+        _push.srv = !!(r.data && r.data.ok);
+        if (_push.srv) _pushRetry.n = 0; else if (r.status !== 401) failed = true;
+      });
+    }).catch(function () { failed = true; }).then(function () {
+      _push.syncing = false;
+      if (failed) pushRetryLater();
+    });
   }
   function pushEnable() {
     if (!PUSH_OK || _push.busy) return;
-    _push.busy = true; setPushOff(false);
+    _push.busy = true; setPushOff(false); _pushRetry.n = 0;
     Notification.requestPermission().then(function (perm) {
       if (perm !== 'granted') { pushToast('ההתראות נחסמו בדפדפן — אפשר לאפשר אותן בהגדרות האתר'); return; }
-      return pushSync(true).then(function () { pushToast(_push.on ? '🔔 התראות פוש הופעלו' : 'לא הצלחנו להפעיל התראות כרגע — נסה שוב בעוד רגע'); });
+      return pushSync(true).then(function () { pushToast(_push.srv ? '🔔 התראות פוש הופעלו' : (_push.on ? '🔔 התראות הופעלו — מסנכרן מול השרת ברקע' : 'לא הצלחנו להפעיל התראות כרגע — נסה שוב בעוד רגע')); });
     }).catch(function () { pushToast('לא הצלחנו להפעיל התראות כרגע'); }).then(function () { _push.busy = false; try { render(); } catch (e) {} });
   }
   function pushDisable() {
     if (!PUSH_OK) return;
-    setPushOff(true); _push.menu = false;
+    setPushOff(true); setPushFlag(false); _push.menu = false;
     pushRegistration().then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (sub) {
       if (!sub) return;
       var ep = sub.endpoint;
       return sub.unsubscribe().then(function () { return pushApi('/api/push/unsubscribe', 'POST', { endpoint: ep }); });
-    }).catch(function () {}).then(function () { _push.on = false; try { render(); } catch (e) {} });
+    }).catch(function () {}).then(function () { _push.on = false; _push.srv = false; try { render(); } catch (e) {} });
   }
+  // coming back to the app/tab: if the server never acknowledged this device, try again right away
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden || !PUSH_OK || !authToken() || Notification.permission !== 'granted' || pushOff()) return;
+    if (!_push.srv) { _pushRetry.n = Math.min(_pushRetry.n, 3); pushSync(true).then(function () { try { render(); } catch (e) {} }); }
+  });
   // tiny toast for push feedback (no permanent banner)
   function pushToast(msg) {
     var el = document.getElementById('ntPushToast');
@@ -643,7 +680,7 @@
     pushEnable();
   }  if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', function (e) {
-      if (e.data && e.data.type === 'nt-open-signals') { try { show(); switchTab('signals'); } catch (er) {} }
+      if (e.data && e.data.type === 'nt-open-signals') { try { show(); switchTab(e.data.tab === 'trades' ? 'trades' : 'signals'); } catch (er) {} }
     });
   }
 
@@ -818,37 +855,6 @@
     if (p.stage === 'entry') return 'אפשר להיכנס';
     return '';
   }
-  function planSteps(s) {
-    var p = s.plan;
-    if (!p) return '';
-    var bd = p.kind === 'breakdown';
-    var idx, steps;
-    if (p.kind === 'pullback') {
-      idx = p.stage === 'entry' ? 3 : (p.stage === 'approach' ? 0 : (p.volContracting ? 2 : 1));
-      steps = [
-        'חזרה לתמיכה ' + fmt(p.level, s.curr) + (p.sma ? ' (SMA30)' : ' (' + p.touches + ' נגיעות)'),
-        'התכנסות עם מחזורי מסחר מתכווצים',
-        'נר היפוך + מחזור מעל הממוצע',
-        'כניסה ' + fmt(p.entry, s.curr)
-      ];
-    } else {
-      idx = { approach: 0, holding: 1, await_retest: 2, entry: 3 }[p.stage];
-      if (idx == null) return '';
-      steps = [
-        (bd ? 'שבירת התמיכה ' : 'פריצת ההתנגדות ') + fmt(p.level, s.curr),
-        p.needed + (bd ? ' נרות שבועיים מתחתיה' : ' נרות שבועיים מעליה') + (p.stage === 'holding' ? ' (' + Math.min(p.closes, p.needed) + '/' + p.needed + ')' : ''),
-        bd ? 'ריטסט מלמטה' : 'ריטסט מלמעלה',
-        'כניסה ' + fmt(p.entry, s.curr)
-      ];
-    }
-    var html = '<div class="plan-steps">';
-    steps.forEach(function (t, i) {
-      var cls = i < idx ? 'done' : (i === idx ? 'cur' : '');
-      var mark = i < idx ? '✓' : (i === 3 && idx === 3 ? '✅' : (i + 1));
-      html += '<div class="plan-step ' + cls + '"><span class="plan-dot">' + mark + '</span><span class="plan-txt">' + esc(t) + '</span></div>';
-    });
-    return html + '</div>';
-  }
   function planBanner(s) {
     var p = s.plan;
     if (!p) return '';
@@ -896,10 +902,7 @@
         ? '⚡ המחיר בתמיכה ' + lvl + ' — היכון לכניסה ' + fmt(p.entry, s.curr) + ' בנר היפוך ומחזור מעל הממוצע.'
         : '⚡ השבירה ו-5 הנרות הושלמו — המחיר מתקרב לרמת הכניסה ' + fmt(p.entry, s.curr) + '. היכון לריטסט.';
     } else {
-      cls = 'go';
-      msg = p.kind === 'pullback'
-        ? '✅ אפשר להיכנס עכשיו — נר היפוך במחזור מעל הממוצע בתמיכה ' + lvl + '. כניסה ' + fmt(p.entry, s.curr) + '.'
-        : '✅ אפשר להיכנס עכשיו — ' + (bd ? 'שבירה + ' : 'פריצה + ') + Math.max(p.closes, p.needed) + ' נרות + ריטסט הושלמו. כניסה ' + fmt(p.entry, s.curr) + '.';
+      return '';   // ready to enter: the entry card itself says so, no extra banner
     }
     return '<div class="plan-banner ' + cls + '">' + msg + '</div>';
   }
@@ -920,7 +923,7 @@
     return '<div class="aggr-note"><b>⚡ אופציה אגרסיבית יותר — סטופ קצר</b> · כניסה ' + fmt(s.entry, c) + ' · סטופ ' + fmt(a.stop, c) + ' (' + riskPct.toFixed(1) + '%) · יעד ' + fmt(a.target, c) + ' · יחס 1:' + a.rr +
       '<small>' + esc(a.note || '') + '</small></div>';
   }
-  function planBlock(s) { return aggrBlock(s) + (s.plan ? planBanner(s) + planAggrBlock(s) + planFib(s) + planSteps(s) : ''); }
+  function planBlock(s) { return aggrBlock(s) + (s.plan ? planBanner(s) + planAggrBlock(s) + planFib(s) : ''); }
   // Fibonacci confluence = an extra confirmation that the support is real.
   function planFib(s) {
     var f = s.plan && s.plan.fib;
@@ -1517,10 +1520,181 @@
     return html + '</div>';
   }
 
+  // ---------- admin only: three trading modes (manual · paper · shadow) ----------
+  // Paper and shadow are simulated 100,000$ portfolios run by the server (never real orders). The tiles of all three modes
+  // are always visible; the selected one fills the panel below (manual = the regular "my trades" view, unchanged).
+  var AM_KEY = 'nt_am_sel';
+  var AM_NAMES = { manual: 'ידני', paper: 'Paper', shadow: 'Shadow' };
+  var AM_DESC = {
+    paper: 'כל איתות כניסה מאושר של הסורק נפתח אוטומטית ונסגר בסטופ או ביעד שלו. הפסד קבוע של 1,000$ לעסקה.',
+    shadow: 'יד חופשית: המערכת מחליטה לבד לפי RSI, MACD, ADX, חוזק יחסי מול S&P 500, בדיקה היסטורית על המניה והתוצאות של עצמה. כניסה רק בציון גבוה ויחס סיכוי-סיכון של 1:2 לפחות.'
+  };
+  var _auto = { data: null, ts: 0, busy: false, err: '', exp: {}, more: {} };
+  function amSel() {
+    var v = 'manual';
+    try { v = localStorage.getItem(AM_KEY) || 'manual'; } catch (e) {}
+    return AM_NAMES[v] ? v : 'manual';
+  }
+  function amSelect(m) {
+    if (!AM_NAMES[m]) return;
+    try { localStorage.setItem(AM_KEY, m); } catch (e) {}
+    render();
+    if (m !== 'manual') autoLoad(true);
+  }
+  function autoLoad(force) {
+    if (!isAdmin() || !authToken() || _auto.busy) return;
+    if (!force && Date.now() - _auto.ts < 20000) return;
+    _auto.busy = true; _auto.tried = Date.now();
+    pushApi('/api/auto/state').then(function (r) {
+      if (r.data && r.data.ok) { _auto.data = r.data; _auto.err = ''; _auto.ts = Date.now(); }
+      else _auto.err = (r.data && r.data.error) || 'לא ניתן לטעון את נתוני המסחר האוטומטי';
+    }).catch(function () { _auto.err = 'אין חיבור לשרת'; }).then(function () {
+      _auto.busy = false;
+      if (activeTab === 'trades') { try { render(); } catch (e) {} }
+    });
+  }
+  function autoPoll() { if (isAdmin() && activeTab === 'trades' && !document.hidden) autoLoad(false); }
+  function autoFreeze(mode) {
+    var cur = _auto.data && _auto.data.modes[mode] && _auto.data.modes[mode].summary.frozen;
+    pushApi('/api/auto/freeze', 'POST', { mode: mode, frozen: !cur }).then(function (r) {
+      pushToast(r.data && r.data.ok ? (r.data.frozen ? '⏸️ ' + AM_NAMES[mode] + ' הוקפא — לא ייפתחו עסקאות חדשות' : '▶️ ' + AM_NAMES[mode] + ' חזר לפעול') : ((r.data && r.data.error) || 'הפעולה נכשלה'));
+      autoLoad(true);
+    }).catch(function () { pushToast('הפעולה נכשלה'); });
+  }
+  function autoReset(mode) {
+    if (!window.confirm('לאפס את מצב ' + AM_NAMES[mode] + '? כל העסקאות וההיסטוריה שלו יימחקו והתיק יחזור ל-100,000$.')) return;
+    pushApi('/api/auto/reset', 'POST', { mode: mode, confirm: true }).then(function (r) {
+      pushToast(r.data && r.data.ok ? 'המצב אופס' : ((r.data && r.data.error) || 'האיפוס נכשל'));
+      autoLoad(true);
+    }).catch(function () { pushToast('האיפוס נכשל'); });
+  }
+  function autoSummaryTest() {
+    pushApi('/api/auto/summary-test', 'POST').then(function (r) {
+      pushToast(r.data && r.data.ok ? (r.data.sent ? '🔔 סיכום נשלח לטלפון' : 'אין מכשיר רשום להתראות (לחץ על הפעמון באיתותים)') : 'השליחה נכשלה');
+    }).catch(function () { pushToast('השליחה נכשלה'); });
+  }
+  function autoToggleExp(id) { _auto.exp[id] = !_auto.exp[id]; render(); }
+  function autoMore(mode) { _auto.more[mode] = (_auto.more[mode] || 40) + 60; render(); }
+
+  function aMoney(n, plus) {
+    if (n == null || isNaN(n)) return '--';
+    var s = Math.abs(Math.round(n)).toLocaleString('en-US');
+    return (n < 0 ? '−' : (plus ? '+' : '')) + '$' + s;
+  }
+  function aCls(n) { return n == null || n === 0 ? '' : (n > 0 ? 'pos' : 'neg'); }
+  function aDur(ms) {
+    if (ms == null || ms < 0) return '--';
+    var m = Math.round(ms / 60000);
+    if (m < 60) return m + ' דק׳';
+    var h = Math.round(m / 60);
+    if (h < 48) return h + ' שע׳';
+    return Math.round(h / 24) + ' ימים';
+  }
+  function aDate(ts) {
+    if (!ts) return '--';
+    try { return new Date(ts).toLocaleString('he-IL', { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }); } catch (e) { return '--'; }
+  }
+  function aNum(n, d) { return n == null || isNaN(n) ? '--' : Number(n).toFixed(d == null ? 2 : d); }
+
+  function amTile(mode) {
+    var sel = amSel() === mode, cls = 'am-tile' + (sel ? ' on' : '') + ' m-' + mode;
+    var inner;
+    if (mode === 'manual') {
+      var tr = loadTrades(), n = tr.filter(function (t) { return t.status === 'open'; }).length;
+      inner = '<div class="am-name">ידני</div><div class="am-big">' + n + '</div><div class="am-sub">עסקאות פתוחות</div><div class="am-sub2">לפי החלטתך</div>';
+    } else {
+      var d = _auto.data && _auto.data.modes && _auto.data.modes[mode], s = d && d.summary;
+      if (!s) inner = '<div class="am-name">' + AM_NAMES[mode] + '</div><div class="am-big">--</div><div class="am-sub">' + (_auto.err ? 'שגיאת טעינה' : 'טוען…') + '</div>';
+      else {
+        var tot = s.equity - s.startEquity;
+        inner = '<div class="am-name">' + AM_NAMES[mode] + (s.frozen ? ' <span class="am-frz">⏸</span>' : '') + '</div>' +
+          '<div class="am-big ' + aCls(tot) + '">' + aMoney(tot, true) + '</div>' +
+          '<div class="am-sub">היום <b class="' + aCls(s.todayPnl) + '">' + aMoney(s.todayPnl, true) + '</b></div>' +
+          '<div class="am-sub2">' + s.openCount + ' פתוחות · ' + (s.winRate != null ? s.winRate + '% הצלחה' : 'אין סגורות') + '</div>';
+      }
+    }
+    return '<button type="button" class="' + cls + '" onclick="NTSignals.amSelect(\'' + mode + '\')">' + inner + '</button>';
+  }
+  function amTiles() {
+    return '<div class="am-tiles" role="tablist" aria-label="מצבי מסחר">' + amTile('manual') + amTile('paper') + amTile('shadow') + '</div>';
+  }
+
+  function aStat(label, val, cls) { return '<div class="am-st"><span>' + label + '</span><b class="' + (cls || '') + '">' + val + '</b></div>'; }
+  function aTradeRow(mode, t) {
+    var open = t.status === 'open', long = t.dir === 'long';
+    var pnl = open ? (long ? t.lastPrice - t.entry : t.entry - t.lastPrice) * t.shares : t.pnl;
+    var r = pnl != null && t.risk ? pnl / t.risk : null;
+    var dur = (open ? Date.now() : t.closeTs) - t.openTs;
+    var exitTxt = open ? 'פתוחה' : (t.exitType === 'target' ? '🎯 יעד' : '🛑 סטופ');
+    var exp = !!_auto.exp[t.id];
+    var why = (t.why && t.why.length) ? '<ul class="am-why">' + t.why.map(function (w) { return '<li>' + esc(w) + '</li>'; }).join('') + '</ul>' : '';
+    return '<div class="am-tr' + (open ? '' : ' closed') + '">' +
+      '<div class="am-tr-main" onclick="NTSignals.autoToggleExp(\'' + esc(t.id) + '\')">' +
+        '<div class="am-c am-c-sym"><b>' + esc(dispSym(t.sym)) + '</b><span class="tr-dir ' + t.dir + '">' + (long ? '▲ לונג' : '▼ שורט') + '</span></div>' +
+        '<div class="am-c"><small>כניסה</small>' + fmt(t.entry, '$') + '</div>' +
+        '<div class="am-c"><small>' + (open ? 'מחיר נוכחי' : 'יציאה') + '</small>' + fmt(open ? t.lastPrice : t.closePrice, '$') + '</div>' +
+        '<div class="am-c"><small>סטופ / יעד</small>' + fmt(t.stop, '$') + ' / ' + fmt(t.target, '$') + '</div>' +
+        '<div class="am-c am-c-pnl"><small>' + exitTxt + '</small><b class="' + aCls(pnl) + '">' + aMoney(pnl, true) + '</b><em class="' + aCls(r) + '">' + (r == null ? '' : (r >= 0 ? '+' : '−') + Math.abs(r).toFixed(2) + 'R') + '</em></div>' +
+        '<div class="am-c am-c-time"><small>משך</small>' + aDur(dur) + '</div>' +
+      '</div>' +
+      (exp ? '<div class="am-tr-det">' +
+        '<div class="am-det-grid">' +
+          '<div><small>נפתחה</small>' + aDate(t.openTs) + '</div>' +
+          '<div><small>' + (open ? 'עדיין פתוחה' : 'נסגרה') + '</small>' + (open ? '--' : aDate(t.closeTs)) + '</div>' +
+          '<div><small>כמות</small>' + t.shares.toLocaleString('en-US') + ' מניות</div>' +
+          '<div><small>סיכון</small>' + aMoney(t.risk) + ' · 1:' + aNum(t.rr, 1) + '</div>' +
+          '<div><small>שיטה</small>' + esc(t.setupHe || t.setup || '--') + '</div>' +
+          (t.score != null ? '<div><small>ציון</small>' + t.score + '/100</div>' : '') +
+        '</div>' + why +
+      '</div>' : '') +
+    '</div>';
+  }
+  function autoPanel(mode) {
+    var d = _auto.data && _auto.data.modes && _auto.data.modes[mode];
+    if (!d) return '<div class="sf-empty">' + (_auto.err ? esc(_auto.err) : 'טוען נתונים…') + '</div>';
+    var s = d.summary, frozen = s.frozen;
+    var html = '<div class="am-panel m-' + mode + '">' +
+      '<div class="am-ph"><div><h3>' + AM_NAMES[mode] + (frozen ? ' <span class="am-frz">⏸ מוקפא</span>' : '') + '</h3><p>' + esc(AM_DESC[mode]) + '</p></div>' +
+        '<div class="am-acts">' +
+          '<button type="button" class="am-btn' + (frozen ? ' on' : '') + '" onclick="NTSignals.autoFreeze(\'' + mode + '\')">' + (frozen ? '▶️ המשך' : '⏸️ הקפא') + '</button>' +
+          '<button type="button" class="am-btn" onclick="NTSignals.autoSummaryTest()" title="שלח עכשיו את הסיכום היומי לטלפון">🔔 סיכום לטלפון</button>' +
+          '<button type="button" class="am-btn danger" onclick="NTSignals.autoReset(\'' + mode + '\')">איפוס</button>' +
+        '</div></div>' +
+      '<div class="am-stats">' +
+        aStat('שווי תיק', aMoney(s.equity), '') +
+        aStat('רווח כולל', aMoney(s.equity - s.startEquity, true), aCls(s.equity - s.startEquity)) +
+        aStat('היום', aMoney(s.todayPnl, true), aCls(s.todayPnl)) +
+        aStat('ממומש / צף', aMoney(s.realized, true) + ' / ' + aMoney(s.unrealized, true), '') +
+        aStat('אחוז הצלחה', s.winRate != null ? s.winRate + '% (' + s.wins + '/' + s.closedCount + ')' : '--', '') +
+        aStat('R ממוצע', s.avgR != null ? aNum(s.avgR) : '--', aCls(s.avgR)) +
+        aStat('פקטור רווח', s.profitFactor == null ? (s.closedCount ? '∞' : '--') : aNum(s.profitFactor), '') +
+        aStat('משך ממוצע', s.avgDurationDays != null ? s.avgDurationDays + ' ימים' : '--', '') +
+        aStat('ירידה מקסימלית', aMoney(-s.maxDrawdown), s.maxDrawdown ? 'neg' : '') +
+        aStat('חשיפה', aMoney(s.exposure) + ' · ' + s.longs + '▲ ' + s.shorts + '▼', '') +
+      '</div>';
+    html += '<div class="am-sec">פוזיציות פתוחות (' + d.open.length + ')</div>';
+    html += d.open.length ? '<div class="am-list">' + d.open.map(function (t) { return aTradeRow(mode, t); }).join('') + '</div>' : '<div class="sf-empty">אין פוזיציות פתוחות.</div>';
+    var lim = _auto.more[mode] || 40, closed = d.closed.slice(0, lim);
+    html += '<div class="am-sec">היסטוריה (' + s.closedCount + ')</div>';
+    html += closed.length ? '<div class="am-list">' + closed.map(function (t) { return aTradeRow(mode, t); }).join('') + '</div>' : '<div class="sf-empty">עדיין לא נסגרו עסקאות.</div>';
+    if (d.closed.length > lim) html += '<button type="button" class="am-btn more" onclick="NTSignals.autoMore(\'' + mode + '\')">הצג עוד</button>';
+    if (d.bySetup && d.bySetup.length) {
+      html += '<div class="am-sec">תוצאות לפי שיטה</div><div class="am-setups">' + d.bySetup.slice().sort(function (a, b) { return b.pnl - a.pnl; }).map(function (x) {
+        return '<div class="am-su"><b>' + esc(x.setupHe || x.setup) + '</b><span>' + x.n + ' עסקאות · ' + Math.round(x.wins / x.n * 100) + '% הצלחה</span><em class="' + aCls(x.pnl) + '">' + aMoney(x.pnl, true) + '</em></div>';
+      }).join('') + '</div>';
+    }
+    html += '<div class="am-note">סימולציה בלבד — אין ביצוע אמיתי: אין עמלות או החלקה, סטופ ויעד מתמלאים במחיר הרמה עצמה. מניות ארה״ב בלבד. סיכון קבוע של ' + aMoney(s.riskPerTrade) + ' לעסקה (1% מתיק של ' + aMoney(s.startEquity) + '). מצב מוקפא לא פותח עסקאות חדשות אך ממשיך לנהל את הפתוחות.</div>';
+    return html + '</div>';
+  }
+
   function renderTrades() {
+    var admin = isAdmin(), sel = admin ? amSel() : 'manual';
+    var head = admin ? amTiles() : '';
+    if (admin && !_auto.data && Date.now() - (_auto.tried || 0) > 15000) autoLoad(true);
+    if (admin && sel !== 'manual') return usLine() + head + autoPanel(sel);
     var list = renderTradesList();
-    if (!loadTrades().length) return usLine() + list;
-    return usLine() + '<div class="td-wrap"><div class="td-left">' + tradeSideLeft() + '</div>' +
+    if (!loadTrades().length) return usLine() + head + list;
+    return usLine() + head + '<div class="td-wrap"><div class="td-left">' + tradeSideLeft() + '</div>' +
       '<div class="td-main">' + tfBar() + list + '</div>' +
       '<div class="td-right">' + tradeSideRight() + '</div></div>';
   }
@@ -1849,7 +2023,7 @@
     var sb = document.getElementById('sfBody');
     if (sb) sb.scrollTop = 0;
     render();
-    if (tab === 'trades') refreshTradePrices(true);
+    if (tab === 'trades') { refreshTradePrices(true); autoPoll(); }
     if (tab === 'trades' || tab === 'signals') { usPull(); syncServerSignals(); }
   }
 
@@ -3284,7 +3458,7 @@
     refreshTimer = setInterval(function () {
       if (document.hidden) return;   // background tab: no polling (visibilitychange re-syncs on return)
       var feed = document.getElementById('signalFeed');
-      if (feed && feed.style.display !== 'none') { syncServerSignals(); render(); refreshTradePrices(); usPull(); }
+      if (feed && feed.style.display !== 'none') { syncServerSignals(); render(); refreshTradePrices(); usPull(); autoPoll(); }
     }, 30000);
   }
   function stopAutoRefresh() { if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; } }
@@ -3297,7 +3471,7 @@
     try { pushSync(!pushOff()).then(function () { try { render(); } catch (e) {} }); } catch (e) {}   // re-register this device for push when permission was already granted
     try {
       var qt = new URLSearchParams(location.search).get('tab');
-      if (qt === 'signals') { setTimeout(function () { try { show(); switchTab('signals'); } catch (er) {} }, 400); }
+      if (qt === 'signals' || qt === 'trades') { setTimeout(function () { try { show(); switchTab(qt); } catch (er) {} }, 400); }
     } catch (e) {}
     // Watch every 90 s while the tab is VISIBLE: signals from the server + open trades vs live price → exit alerts.
     if (!window.__ntSigBg) {
@@ -3339,6 +3513,7 @@
     switchTab: switchTab, openTradeModal: openTradeModal, tmCalc: tmCalc, tmFill: tmFill, tmConfirm: tmConfirm, tmClose: tmClose, closeTrade: closeTrade, toggleTradeChart: toggleTradeChart, syncNow: syncNow,
     openEditModal: openEditModal, emMode: emMode, emCalc: emCalc, emFillLive: emFillLive, emConfirm: emConfirm, emClose: emClose,
     cancelAlert: cancelAlert, pushBellClick: pushBellClick, pushEnable: pushEnable, pushDisable: pushDisable, pushTest: pushTest, tfToggleOpen: tfToggleOpen, tfToggle: tfToggle, tfAll: tfAll, tfClear: tfClear,
+    amSelect: amSelect, autoFreeze: autoFreeze, autoReset: autoReset, autoSummaryTest: autoSummaryTest, autoToggleExp: autoToggleExp, autoMore: autoMore,
     riskCalc: riskCalc, toggleDisc: toggleDisc,
     aiSuggest: aiSuggest, aiKey: aiKey, aiPick: aiPick, aiNext: aiNext, aiSugHideLater: aiSugHideLater,
     analyze: analyze, render: render,
