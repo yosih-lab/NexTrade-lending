@@ -211,7 +211,7 @@ function shadowScore(c, ind, rsDiff, bt, ownSetup) {
 
 // ---------------------------------------------------------------- the engine (state + statistics)
 // floorTs: signals published before this moment are never auto-entered (set on reset / resume from a freeze)
-function blankMode(floorTs) { return { frozen: false, since: Date.now(), floorTs: floorTs || 0, seq: 0, trades: [], lastSummaryDay: '' }; }
+function blankMode(floorTs) { return { frozen: false, since: Date.now(), floorTs: floorTs || 0, mktGate: true, seq: 0, trades: [], lastSummaryDay: '' }; }
 
 function createEngine(opts) {
   opts = opts || {};
@@ -221,7 +221,7 @@ function createEngine(opts) {
   function load(mode, saved) {
     if (!MODES.includes(mode) || !saved || typeof saved !== 'object') return;
     const m = blankMode();
-    m.frozen = !!saved.frozen; m.since = saved.since || m.since; m.floorTs = saved.floorTs || 0; m.seq = saved.seq || 0; m.lastSummaryDay = saved.lastSummaryDay || '';
+    m.frozen = !!saved.frozen; m.since = saved.since || m.since; m.floorTs = saved.floorTs || 0; m.mktGate = !!saved.mktGate; m.seq = saved.seq || 0; m.lastSummaryDay = saved.lastSummaryDay || '';
     m.trades = Array.isArray(saved.trades) ? saved.trades.filter(t => t && t.id && t.sym) : [];
     st[mode] = m;
   }
@@ -354,7 +354,7 @@ function createEngine(opts) {
     if (st[mode].frozen && !frozen) st[mode].floorTs = Date.now();   // signals that appeared while frozen are not entered afterwards
     st[mode].frozen = !!frozen; onChange(mode); return true;
   }
-  function reset(mode) { if (!st[mode]) return false; st[mode] = blankMode(Date.now()); onChange(mode); return true; }
+  function reset(mode, floor) { if (!st[mode]) return false; st[mode] = blankMode(floor === undefined ? Date.now() : floor); onChange(mode); return true; }
   function floorTs(mode) { return st[mode] ? st[mode].floorTs || 0 : 0; }
   function openSymbols() {
     const s = new Set();

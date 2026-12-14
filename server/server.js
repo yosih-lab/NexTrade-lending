@@ -18,7 +18,7 @@ const app     = express();
 // ("Exited with status 1"). They are logged with the full stack instead, so the cause is visible in the Render logs.
 // Errors during start-up (before the port is open) still exit, so a really broken deploy is not hidden.
 let _listening = false;
-const SERVER_BUILD = '20261214a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
+const SERVER_BUILD = '20261214b';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
 console.log('[NexTrade] build ' + SERVER_BUILD);
 process.on('unhandledRejection', (reason) => {
   console.error('[CRASH-GUARD] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
@@ -2725,10 +2725,25 @@ async function loadAuto() {
       let all = {}; try { all = JSON.parse(fs.readFileSync(AUTO_FILE, 'utf8')); } catch (e) {}
       AutoTrade.MODES.forEach(m => { if (all[m]) autoEngine.load(m, all[m]); });
     }
+    // one-time cleanup: positions opened before the market-hours rule were opened with the market closed and never really existed
+    AutoTrade.MODES.forEach(m => { if (!autoEngine.state[m].mktGate) { autoEngine.reset(m, 0); console.log('[Auto] reset', m, '(opened outside market hours)'); } });
     console.log('[Auto] loaded — paper:', autoEngine.state.paper.trades.length, 'trades · shadow:', autoEngine.state.shadow.trades.length, 'trades');
   } catch (e) { console.error('[Auto] load exception:', e.message); }
 }
 const autoUsStock = (sym) => !!sym && !/\.TA$/i.test(sym) && !isIndexSym(sym) && !/=[FX]$|-USD$|^\^/.test(sym);
+
+// US regular session: Mon–Fri 09:30–16:00 New York time (16:30–23:00 Israel). Simulated positions are opened and managed ONLY
+// while it is open — outside it Yahoo just repeats the last close, and nothing can really be bought.
+const US_HOLIDAYS = new Set(['2026-12-25', '2027-01-01', '2027-01-18', '2027-02-15', '2027-03-26', '2027-05-31', '2027-06-18', '2027-07-05', '2027-09-06', '2027-11-25', '2027-12-24']);
+function usMarketOpen(ts) {
+  const p = {};
+  new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+    .formatToParts(new Date(ts || Date.now())).forEach(x => { p[x.type] = x.value; });
+  if (p.weekday === 'Sat' || p.weekday === 'Sun') return false;
+  if (US_HOLIDAYS.has(p.year + '-' + p.month + '-' + p.day)) return false;
+  const min = (parseInt(p.hour, 10) % 24) * 60 + parseInt(p.minute, 10);
+  return min >= 9 * 60 + 30 && min < 16 * 60;
+}
 
 // PAPER: every published entry signal that is still live (not stopped / not at target) is mirrored as a position at the
 // signal's own entry / stop / target, stamped with the signal's own publish time. Runs after every scan and every minute,
@@ -2736,22 +2751,25 @@ const autoUsStock = (sym) => !!sym && !/\.TA$/i.test(sym) && !isIndexSym(sym) &&
 function autoPaperOpen(sig) {
   if (!autoEngine || !sig || !autoUsStock(sig.sym) || !sig.tracked || sig.planOnly || sig.exit) return null;
   if (sig.direction !== 'long' && sig.direction !== 'short') return null;
-  const lp = sig.lastPrice;
-  if (lp != null && (sig.direction === 'long' ? (lp <= sig.stop || lp >= sig.target) : (lp >= sig.stop || lp <= sig.target))) return null;
+  const now = Date.now(), lp = sig.lastPrice;
+  // only with a live price from the open market, still near the signal's entry level and not past its stop / target
+  if (lp == null || !isFinite(lp) || now - (sig.lastPriceTs || 0) > 10 * 60 * 1000) return null;
+  if (Math.abs(lp - sig.entry) / sig.entry > 0.015) return null;
+  if (sig.direction === 'long' ? (lp <= sig.stop || lp >= sig.target) : (lp >= sig.stop || lp <= sig.target)) return null;
   if ((sig.ts || 0) < autoEngine.floorTs('paper')) return null;
   const t = autoEngine.openTrade('paper', {
     sym: sig.sym, dir: sig.direction, entry: sig.entry, stop: sig.stop, target: sig.target,
     setup: sig.setup, setupHe: SETUP_HE[sig.setup] || sig.setup, source: 'signal', kind: 'confirmed', sigKey: sig.key,
-    why: ['נפתח אוטומטית: איתות כניסה מאושר של הסורק (' + (SETUP_HE[sig.setup] || sig.setup) + ')'], now: sig.ts || Date.now()
+    why: ['נפתח אוטומטית: איתות כניסה מאושר של הסורק (' + (SETUP_HE[sig.setup] || sig.setup) + ')'], now: now
   });
   if (t) {
-    if (lp != null && isFinite(lp)) { t.lastPrice = lp; t.lastTs = Date.now(); }
+    t.lastPrice = lp; t.lastTs = now;
     console.log('[Auto] PAPER open', t.sym, t.dir, 'entry', t.entry, 'stop', t.stop, 'target', t.target, 'shares', t.shares);
   }
   return t;
 }
 function autoPaperSync() {
-  if (!autoEngine || autoEngine.state.paper.frozen) return 0;
+  if (!autoEngine || autoEngine.state.paper.frozen || !usMarketOpen()) return 0;
   let n = 0;
   _sigStore.forEach(s => { try { if (autoPaperOpen(s)) n++; } catch (e) { console.error('[Auto] paper error', s && s.sym, e.message); } });
   if (n) console.log('[Auto] PAPER synced', n, 'signal(s)');
@@ -2772,7 +2790,7 @@ async function spxRet13() {
   return _spx.ret13;
 }
 async function autoShadowConsider(sym, bars, a, price) {
-  if (!autoEngine || !NTScanner || autoEngine.state.shadow.frozen || !autoUsStock(sym)) return;
+  if (!autoEngine || !NTScanner || autoEngine.state.shadow.frozen || !usMarketOpen() || !autoUsStock(sym)) return;
   const cand = AutoTrade.extractCandidate(a, price);
   if (!cand) return;
   const dayKey = autoEngine.dayKeyIL(Date.now());
@@ -2805,7 +2823,7 @@ async function autoShadowConsider(sym, bars, a, price) {
 // every minute: live prices of the open simulated positions → stop / target
 let _autoTrackBusy = false;
 async function trackAutoTrades() {
-  if (!autoEngine || _autoTrackBusy || isWeekendIL()) return;
+  if (!autoEngine || _autoTrackBusy || !usMarketOpen()) return;
   const syms = autoEngine.openSymbols();
   if (!syms.length) return;
   _autoTrackBusy = true;
@@ -2861,7 +2879,7 @@ app.get('/api/auto/state', requireAdmin, (req, res) => {
   if (!autoEngine) return res.status(503).json({ error: 'המסחר האוטומטי אינו זמין' });
   res.setHeader('Cache-Control', 'no-store');
   const now = Date.now();
-  res.json({ ok: true, now: now, minScore: SHADOW_MIN_SCORE, modes: { paper: autoEngine.clientState('paper', now), shadow: autoEngine.clientState('shadow', now) } });
+  res.json({ ok: true, now: now, marketOpen: usMarketOpen(now), minScore: SHADOW_MIN_SCORE, modes: { paper: autoEngine.clientState('paper', now), shadow: autoEngine.clientState('shadow', now) } });
 });
 app.post('/api/auto/freeze', requireAdmin, (req, res) => {
   const b = req.body || {};

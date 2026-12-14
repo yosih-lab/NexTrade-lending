@@ -1567,7 +1567,7 @@
     if (!force && Date.now() - _auto.ts < 20000) return;
     _auto.busy = true; _auto.tried = Date.now();
     pushApi('/api/auto/state').then(function (r) {
-      if (r.data && r.data.ok) { _auto.data = r.data; _auto.err = ''; _auto.ts = Date.now(); }
+      if (r.data && r.data.ok) { _auto.data = r.data; _auto.market = !!r.data.marketOpen; _auto.err = ''; _auto.ts = Date.now(); }
       else _auto.err = (r.data && r.data.error) || 'לא ניתן לטעון את נתוני המסחר האוטומטי';
     }).catch(function () { _auto.err = 'אין חיבור לשרת'; }).then(function () {
       _auto.busy = false;
@@ -1692,6 +1692,9 @@
     if (!d) return '<div class="sf-empty">' + (_auto.err ? esc(_auto.err) : 'טוען נתונים…') + '</div>';
     var s = d.summary, frozen = s.frozen;
     var html = '<div class="am-panel m-' + mode + '">' +
+      '<div class="am-mkt ' + (_auto.market ? 'open' : 'closed') + '">' + (_auto.market
+        ? '🟢 שוק ארה״ב פתוח — עסקאות נפתחות ומנוהלות כעת'
+        : '🔴 שוק ארה״ב סגור — לא נפתחות עסקאות חדשות והמחירים הם סגירה אחרונה. המסחר נפתח בימים א׳–ה׳ ב-16:30 שעון ישראל') + '</div>' +
       '<div class="am-ph"><div><h3>' + AM_NAMES[mode] + (frozen ? ' <span class="am-frz">⏸ מוקפא</span>' : '') + '</h3><p>' + esc(AM_DESC[mode]) + '</p></div>' +
         '<div class="am-acts">' +
           '<button type="button" class="am-btn' + (frozen ? ' on' : '') + '" onclick="NTSignals.autoFreeze(\'' + mode + '\')">' + (frozen ? '▶️ המשך' : '⏸️ הקפא') + '</button>' +
