@@ -1550,7 +1550,7 @@
     paper: 'כל איתות כניסה מאושר של הסורק נפתח אוטומטית ונסגר בסטופ או ביעד שלו. הפסד קבוע של 1,000$ לעסקה.',
     shadow: 'יד חופשית: המערכת מחליטה לבד לפי RSI, MACD, ADX, חוזק יחסי מול S&P 500, בדיקה היסטורית על המניה והתוצאות של עצמה. כניסה רק בציון גבוה ויחס סיכוי-סיכון של 1:2 לפחות.'
   };
-  var _auto = { data: null, ts: 0, busy: false, err: '', exp: {}, more: {} };
+  var _auto = { data: null, ts: 0, busy: false, err: '', more: {} };
   function amSel() {
     var v = 'manual';
     try { v = localStorage.getItem(AM_KEY) || 'manual'; } catch (e) {}
@@ -1594,7 +1594,6 @@
       pushToast(r.data && r.data.ok ? (r.data.sent ? '🔔 סיכום נשלח לטלפון' : 'אין מכשיר רשום להתראות (לחץ על הפעמון באיתותים)') : 'השליחה נכשלה');
     }).catch(function () { pushToast('השליחה נכשלה'); });
   }
-  function autoToggleExp(id) { _auto.exp[id] = !_auto.exp[id]; render(); }
   function autoMore(mode) { _auto.more[mode] = (_auto.more[mode] || 40) + 60; render(); }
 
   function aMoney(n, plus) {
@@ -1641,33 +1640,51 @@
   }
 
   function aStat(label, val, cls) { return '<div class="am-st"><span>' + label + '</span><b class="' + (cls || '') + '">' + val + '</b></div>'; }
+  // One position card: side colour (green long / red short), P&L, a stop→target gauge, the four price levels
+  // (stop in red, target in green) and the opening details — always visible, nothing to expand.
+  function aFrac(t, p) {
+    var tot = t.dir === 'long' ? t.target - t.stop : t.stop - t.target;
+    if (!(tot > 0) || p == null) return null;
+    var v = (t.dir === 'long' ? p - t.stop : t.stop - p) / tot * 100;
+    return Math.max(0, Math.min(100, v));
+  }
+  function aLv(cls, label, price, sub) {
+    return '<div class="am-lv ' + cls + '"><span>' + label + '</span><b>' + fmt(price, '$') + '</b>' + (sub ? '<em>' + sub + '</em>' : '') + '</div>';
+  }
   function aTradeRow(mode, t) {
     var open = t.status === 'open', long = t.dir === 'long';
+    var px = open ? t.lastPrice : t.closePrice;
     var pnl = open ? (long ? t.lastPrice - t.entry : t.entry - t.lastPrice) * t.shares : t.pnl;
     var r = pnl != null && t.risk ? pnl / t.risk : null;
     var dur = (open ? Date.now() : t.closeTs) - t.openTs;
-    var exitTxt = open ? 'פתוחה' : (t.exitType === 'target' ? '🎯 יעד' : '🛑 סטופ');
-    var exp = !!_auto.exp[t.id];
+    var riskPct = Math.abs(t.entry - t.stop) / t.entry * 100, rewPct = Math.abs(t.target - t.entry) / t.entry * 100;
+    var chg = px != null ? (long ? px - t.entry : t.entry - px) / t.entry * 100 : null;
+    var state = open ? '<span class="am-state open">● פתוחה</span>' : (t.exitType === 'target' ? '<span class="am-state win">🎯 הגיעה ליעד</span>' : '<span class="am-state loss">🛑 נעצרה בסטופ</span>');
+    var ef = aFrac(t, t.entry), pf = aFrac(t, px);
+    var gauge = ef == null ? '' : '<div class="am-gauge">' +
+      '<i class="am-g-pin entry" style="right:' + ef.toFixed(1) + '%" title="כניסה"></i>' +
+      (pf != null ? '<i class="am-g-pin now" style="right:' + pf.toFixed(1) + '%" title="' + (open ? 'מחיר נוכחי' : 'יציאה') + '"></i>' : '') + '</div>';
     var why = (t.why && t.why.length) ? '<ul class="am-why">' + t.why.map(function (w) { return '<li>' + esc(w) + '</li>'; }).join('') + '</ul>' : '';
-    return '<div class="am-tr' + (open ? '' : ' closed') + '">' +
-      '<div class="am-tr-main" onclick="NTSignals.autoToggleExp(\'' + esc(t.id) + '\')">' +
-        '<div class="am-c am-c-sym"><b>' + esc(dispSym(t.sym)) + '</b><span class="tr-dir ' + t.dir + '">' + (long ? '▲ לונג' : '▼ שורט') + '</span></div>' +
-        '<div class="am-c"><small>כניסה</small>' + fmt(t.entry, '$') + '</div>' +
-        '<div class="am-c"><small>' + (open ? 'מחיר נוכחי' : 'יציאה') + '</small>' + fmt(open ? t.lastPrice : t.closePrice, '$') + '</div>' +
-        '<div class="am-c"><small>סטופ / יעד</small>' + fmt(t.stop, '$') + ' / ' + fmt(t.target, '$') + '</div>' +
-        '<div class="am-c am-c-pnl"><small>' + exitTxt + '</small><b class="' + aCls(pnl) + '">' + aMoney(pnl, true) + '</b><em class="' + aCls(r) + '">' + (r == null ? '' : (r >= 0 ? '+' : '−') + Math.abs(r).toFixed(2) + 'R') + '</em></div>' +
-        '<div class="am-c am-c-time"><small>משך</small>' + aDur(dur) + '</div>' +
+    return '<div class="am-tr ' + t.dir + (open ? '' : ' closed') + '">' +
+      '<div class="am-tr-top">' +
+        '<div class="am-id"><b class="am-sym">' + esc(dispSym(t.sym)) + '</b><span class="am-dir ' + t.dir + '">' + (long ? '▲ לונג' : '▼ שורט') + '</span>' + state + '</div>' +
+        '<div class="am-pl ' + aCls(pnl) + '"><b>' + aMoney(pnl, true) + '</b><em>' + (r == null ? '' : (r >= 0 ? '+' : '−') + Math.abs(r).toFixed(2) + 'R') + (chg == null ? '' : ' · ' + (chg >= 0 ? '+' : '−') + Math.abs(chg).toFixed(2) + '%') + '</em></div>' +
       '</div>' +
-      (exp ? '<div class="am-tr-det">' +
-        '<div class="am-det-grid">' +
-          '<div><small>נפתחה</small>' + aDate(t.openTs) + '</div>' +
-          '<div><small>' + (open ? 'עדיין פתוחה' : 'נסגרה') + '</small>' + (open ? '--' : aDate(t.closeTs)) + '</div>' +
-          '<div><small>כמות</small>' + t.shares.toLocaleString('en-US') + ' מניות</div>' +
-          '<div><small>סיכון</small>' + aMoney(t.risk) + ' · 1:' + aNum(t.rr, 1) + '</div>' +
-          '<div><small>שיטה</small>' + esc(t.setupHe || t.setup || '--') + '</div>' +
-          (t.score != null ? '<div><small>ציון</small>' + t.score + '/100</div>' : '') +
-        '</div>' + why +
-      '</div>' : '') +
+      gauge +
+      '<div class="am-lvls">' +
+        aLv('stop', '🛑 סטופ', t.stop, '−' + riskPct.toFixed(1) + '%') +
+        aLv('entry', 'כניסה', t.entry, '') +
+        aLv('now', open ? 'מחיר נוכחי' : 'מחיר יציאה', px, '') +
+        aLv('tp', '🎯 יעד', t.target, '+' + rewPct.toFixed(1) + '%') +
+      '</div>' +
+      '<div class="am-open">' +
+        '<div class="am-ob main"><small>נפתחה</small><b>' + aDate(t.openTs) + '</b><em>במחיר ' + fmt(t.entry, '$') + '</em></div>' +
+        (open ? '<div class="am-ob"><small>משך</small><b>' + aDur(dur) + '</b></div>'
+              : '<div class="am-ob main"><small>נסגרה</small><b>' + aDate(t.closeTs) + '</b><em>במחיר ' + fmt(t.closePrice, '$') + ' · ' + aDur(dur) + '</em></div>') +
+        '<div class="am-ob"><small>כמות</small><b>' + t.shares.toLocaleString('en-US') + '</b><em>מניות</em></div>' +
+        '<div class="am-ob"><small>סיכון</small><b>' + aMoney(t.risk) + '</b><em>יחס 1:' + aNum(t.rr, 1) + '</em></div>' +
+        '<div class="am-ob"><small>שיטה</small><b>' + esc(t.setupHe || t.setup || '--') + '</b>' + (t.score != null ? '<em>ציון ' + t.score + '/100</em>' : '') + '</div>' +
+      '</div>' + why +
     '</div>';
   }
   function autoPanel(mode) {
@@ -3534,7 +3551,7 @@
     switchTab: switchTab, openTradeModal: openTradeModal, tmCalc: tmCalc, tmFill: tmFill, tmConfirm: tmConfirm, tmClose: tmClose, closeTrade: closeTrade, toggleTradeChart: toggleTradeChart, syncNow: syncNow,
     openEditModal: openEditModal, emMode: emMode, emCalc: emCalc, emFillLive: emFillLive, emConfirm: emConfirm, emClose: emClose,
     cancelAlert: cancelAlert, pushBellClick: pushBellClick, pushEnable: pushEnable, pushDisable: pushDisable, pushTest: pushTest, tfToggleOpen: tfToggleOpen, tfToggle: tfToggle, tfAll: tfAll, tfClear: tfClear,
-    amSelect: amSelect, toggleExplain: toggleExplain, autoFreeze: autoFreeze, autoReset: autoReset, autoSummaryTest: autoSummaryTest, autoToggleExp: autoToggleExp, autoMore: autoMore,
+    amSelect: amSelect, toggleExplain: toggleExplain, autoFreeze: autoFreeze, autoReset: autoReset, autoSummaryTest: autoSummaryTest, autoMore: autoMore,
     riskCalc: riskCalc, toggleDisc: toggleDisc,
     aiSuggest: aiSuggest, aiKey: aiKey, aiPick: aiPick, aiNext: aiNext, aiSugHideLater: aiSugHideLater,
     analyze: analyze, render: render,
