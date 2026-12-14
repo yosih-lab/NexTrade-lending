@@ -18,7 +18,7 @@ const app     = express();
 // ("Exited with status 1"). They are logged with the full stack instead, so the cause is visible in the Render logs.
 // Errors during start-up (before the port is open) still exit, so a really broken deploy is not hidden.
 let _listening = false;
-const SERVER_BUILD = '20261213a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
+const SERVER_BUILD = '20261214a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
 console.log('[NexTrade] build ' + SERVER_BUILD);
 process.on('unhandledRejection', (reason) => {
   console.error('[CRASH-GUARD] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
@@ -648,9 +648,10 @@ async function seedAndStart() {
   if (NTScanner) {
     await loadSignalsFromDB();
     await loadAuto();
+    autoPaperSync();
     setTimeout(() => { trackAutoTrades().catch(() => {}); }, 30000);
     setInterval(() => { trackAutoTrades().catch(e => console.error('[Auto] track:', e.message)); }, TRACK_CYCLE_MS);
-    setInterval(() => { autoTick().catch(e => console.error('[Auto] tick:', e.message)); }, 60 * 1000);
+    setInterval(() => { try { autoPaperSync(); } catch (e) {} autoTick().catch(e => console.error('[Auto] tick:', e.message)); }, 60 * 1000);
     await loadUsUniverse();
     setInterval(() => { loadUsUniverse().catch(() => {}); }, 24 * 3600 * 1000);
     setTimeout(() => { scanSignalsChunk().catch(e => console.error('[Signals] first scan:', e.message)); }, 8000);
@@ -1774,8 +1775,8 @@ async function scanSignalsChunk() {
     newEntries.forEach(s => {
       if (!_sigByKey[s.key]) return;
       pushNewEntry(_sigByKey[s.key]).catch(e => console.error('[Push] send error:', e.message));
-      try { autoPaperOpen(_sigByKey[s.key]); } catch (e) { console.error('[Auto] paper error', e.message); }
     });
+    autoPaperSync();
     if (added) console.log('[Signals] +' + added + ' new · total', _sigStore.length, '· offset', _scanOffset);
     // persist every cycle (updates, upgrades AND removals), so a restart restores exactly the board the user was looking at
     if (supabase) { persistSignals().catch(() => {}); }
@@ -2729,15 +2730,32 @@ async function loadAuto() {
 }
 const autoUsStock = (sym) => !!sym && !/\.TA$/i.test(sym) && !isIndexSym(sym) && !/=[FX]$|-USD$|^\^/.test(sym);
 
-// PAPER: every NEW published entry signal opens a position at the signal's own entry / stop / target.
+// PAPER: every published entry signal that is still live (not stopped / not at target) is mirrored as a position at the
+// signal's own entry / stop / target, stamped with the signal's own publish time. Runs after every scan and every minute,
+// so signals that were already on the board (before this feature, or before a restart) are picked up too.
 function autoPaperOpen(sig) {
-  if (!autoEngine || !sig || !autoUsStock(sig.sym) || !sig.tracked || sig.planOnly) return;
+  if (!autoEngine || !sig || !autoUsStock(sig.sym) || !sig.tracked || sig.planOnly || sig.exit) return null;
+  if (sig.direction !== 'long' && sig.direction !== 'short') return null;
+  const lp = sig.lastPrice;
+  if (lp != null && (sig.direction === 'long' ? (lp <= sig.stop || lp >= sig.target) : (lp >= sig.stop || lp <= sig.target))) return null;
+  if ((sig.ts || 0) < autoEngine.floorTs('paper')) return null;
   const t = autoEngine.openTrade('paper', {
     sym: sig.sym, dir: sig.direction, entry: sig.entry, stop: sig.stop, target: sig.target,
-    setup: sig.setup, setupHe: SETUP_HE[sig.setup] || sig.setup, source: 'signal', kind: 'confirmed',
-    why: ['נפתח אוטומטית: איתות כניסה מאושר של הסורק (' + (SETUP_HE[sig.setup] || sig.setup) + ')'], now: Date.now()
+    setup: sig.setup, setupHe: SETUP_HE[sig.setup] || sig.setup, source: 'signal', kind: 'confirmed', sigKey: sig.key,
+    why: ['נפתח אוטומטית: איתות כניסה מאושר של הסורק (' + (SETUP_HE[sig.setup] || sig.setup) + ')'], now: sig.ts || Date.now()
   });
-  if (t) console.log('[Auto] PAPER open', t.sym, t.dir, 'entry', t.entry, 'stop', t.stop, 'target', t.target, 'shares', t.shares);
+  if (t) {
+    if (lp != null && isFinite(lp)) { t.lastPrice = lp; t.lastTs = Date.now(); }
+    console.log('[Auto] PAPER open', t.sym, t.dir, 'entry', t.entry, 'stop', t.stop, 'target', t.target, 'shares', t.shares);
+  }
+  return t;
+}
+function autoPaperSync() {
+  if (!autoEngine || autoEngine.state.paper.frozen) return 0;
+  let n = 0;
+  _sigStore.forEach(s => { try { if (autoPaperOpen(s)) n++; } catch (e) { console.error('[Auto] paper error', s && s.sym, e.message); } });
+  if (n) console.log('[Auto] PAPER synced', n, 'signal(s)');
+  return n;
 }
 
 // SHADOW: free-hand decision. Weekly RSI / MACD / ADX / volume / relative strength vs S&P 500 / a quick back-test of the

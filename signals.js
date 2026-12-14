@@ -912,18 +912,37 @@
     var a = s.aggr;
     if (!a || s.planOnly || a.stop == null) return '';
     var c = s.curr, riskPct = Math.abs(s.entry - a.stop) / s.entry * 100;
-    return '<div class="aggr-note"><b>⚡ אופציה אגרסיבית</b> · סטופ ' + fmt(a.stop, c) + ' (' + riskPct.toFixed(1) + '%) · יעד ' + fmt(a.target, c) + ' · יחס 1:' + a.rr +
-      '<small>' + esc(a.note || '') + '</small></div>';
+    return '<div class="aggr-note"><b>⚡ אופציה אגרסיבית</b> · סטופ ' + fmt(a.stop, c) + ' (' + riskPct.toFixed(1) + '%) · יעד ' + fmt(a.target, c) + ' · יחס 1:' + a.rr + '</div>';
   }
   // Same option for a forming-setup (plan) card: the aggressive-entry ruler with a shorter stop under the last weekly low.
   function planAggrBlock(s) {
     var a = s.planOnly && s.plan && s.plan.aggr;
     if (!a || a.stop == null || s.entry == null) return '';
     var c = s.curr, riskPct = Math.abs(s.entry - a.stop) / s.entry * 100;
-    return '<div class="aggr-note"><b>⚡ אופציה אגרסיבית יותר — סטופ קצר</b> · כניסה ' + fmt(s.entry, c) + ' · סטופ ' + fmt(a.stop, c) + ' (' + riskPct.toFixed(1) + '%) · יעד ' + fmt(a.target, c) + ' · יחס 1:' + a.rr +
-      '<small>' + esc(a.note || '') + '</small></div>';
+    return '<div class="aggr-note"><b>⚡ אופציה אגרסיבית יותר — סטופ קצר</b> · כניסה ' + fmt(s.entry, c) + ' · סטופ ' + fmt(a.stop, c) + ' (' + riskPct.toFixed(1) + '%) · יעד ' + fmt(a.target, c) + ' · יחס 1:' + a.rr + '</div>';
   }
-  function planBlock(s) { return aggrBlock(s) + (s.plan ? planBanner(s) + planAggrBlock(s) + planFib(s) : ''); }
+  // The levels stay on every card; the wording behind them (why wait / why enter) is shown only to the admin, behind the envelope icon.
+  function planBlock(s) { return aggrBlock(s) + (s.plan ? planAggrBlock(s) : ''); }
+  function explainBlock(s) {
+    if (!isAdmin() || !_expl[s.key]) return '';
+    var notes = [];
+    if (s.aggr && !s.planOnly && s.aggr.note) notes.push(esc(s.aggr.note));
+    if (s.planOnly && s.plan && s.plan.aggr && s.plan.aggr.note) notes.push(esc(s.plan.aggr.note));
+    var inner = (s.plan ? planBanner(s) : '') + (s.plan ? planFib(s) : '') + notes.map(function (n) { return '<div class="plan-fib">' + n + '</div>'; }).join('');
+    if (!inner) inner = '<div class="plan-fib">אין הסבר נוסף לאיתות הזה.</div>';
+    return '<div class="sig-explain"><div class="sig-explain-h">✉ הסבר האיתות <i>(מנהל בלבד)</i></div>' + inner + '</div>';
+  }
+  var _expl = {};
+  function envBtn(s) {
+    if (!isAdmin()) return '';
+    return '<button type="button" class="sig-env' + (_expl[s.key] ? ' on' : '') + '" title="הסבר האיתות (מנהל)" aria-label="הסבר האיתות" data-k="' + esc(s.key) +
+      '" onclick="event.stopPropagation();NTSignals.toggleExplain(this.getAttribute(\'data-k\'))">✉</button>';
+  }
+  function toggleExplain(key) {
+    _expl[key] = !_expl[key];
+    if (_expl[key]) _expanded[key] = true;
+    render();
+  }
   // Fibonacci confluence = an extra confirmation that the support is real.
   function planFib(s) {
     var f = s.plan && s.plan.fib;
@@ -1052,7 +1071,7 @@
   // Shared detail block (ruler, plan, trend, earnings, actions) for row expansion.
   function sigDetail(s) {
     var earn = earningsInfo(s.sym, s.earnDate);
-    var out = exitBanner(s) + ruler(s) + planBlock(s);
+    var out = exitBanner(s) + ruler(s) + planBlock(s) + explainBlock(s);
     var chips = trendChip(s);
     if (earn && earn.days >= 0 && canUse('earnings')) chips += ' <span class="sig-setup earn' + (earn.days <= 14 ? ' soon' : '') + '">📅 דוחות בעוד ' + earn.days + ' ימים (' + esc(earn.date) + (s.earnEst ? ' · משוער' : '') + ')</span>';
     if (chips) out += '<div class="sr-chips">' + chips + '</div>';
@@ -1086,7 +1105,7 @@
         '</div>' +
         '<span class="sig-status ' + st + '" title="' + STATUS_HINT[st] + '">' + STATUS_TXT[st] + (s.planOnly && s.plan ? ' · ' + esc(planStageText(s.plan)) : '') + '</span>' +
         '<div class="sr-age">' + ageTxt(s.ts) + '</div>' +
-        '<div class="sr-act">' + adminDelBtn(s) + '<span class="sr-chev">' + (open ? '▴' : '▾') + '</span></div>' +
+        '<div class="sr-act">' + envBtn(s) + adminDelBtn(s) + '<span class="sr-chev">' + (open ? '▴' : '▾') + '</span></div>' +
       '</div>' +
       (open ? '<div class="sr-detail">' + sigDetail(s) + '</div>' : '') +
     '</div>';
@@ -1113,6 +1132,7 @@
           (earn && earn.days >= 0 && canUse('earnings') ? ' <span class="sig-setup earn' + (earn.days <= 14 ? ' soon' : '') + '">📅 דוחות בעוד ' + earn.days + ' ימים</span>' : '') + '</div>' +
         '<div class="sig-name">' + esc(s.name) + ' · ' + ageTxt(s.ts) + '</div></div>' +
         '<div class="sig-head-right">' +
+          envBtn(s) +
           adminDelBtn(s) +
           '<button class="sig-fav ' + (fav ? 'on' : '') + '" title="קבל התראה על מניה זו" onclick="NTSignals.toggleFav(\'' + s.sym + '\')">' + (fav ? '★' : '☆') + '</button>' +
           '<span class="sig-dir ' + s.dir + '">' + dirTxt + '</span>' +
@@ -1121,6 +1141,7 @@
       exitBanner(s) +
       ruler(s) +
       planBlock(s) +
+      explainBlock(s) +
       earnTxt +
       '<div class="sig-meta">' +
         '<span class="sig-status ' + st + '">' + STATUS_TXT[st] + '</span>' +
@@ -3513,7 +3534,7 @@
     switchTab: switchTab, openTradeModal: openTradeModal, tmCalc: tmCalc, tmFill: tmFill, tmConfirm: tmConfirm, tmClose: tmClose, closeTrade: closeTrade, toggleTradeChart: toggleTradeChart, syncNow: syncNow,
     openEditModal: openEditModal, emMode: emMode, emCalc: emCalc, emFillLive: emFillLive, emConfirm: emConfirm, emClose: emClose,
     cancelAlert: cancelAlert, pushBellClick: pushBellClick, pushEnable: pushEnable, pushDisable: pushDisable, pushTest: pushTest, tfToggleOpen: tfToggleOpen, tfToggle: tfToggle, tfAll: tfAll, tfClear: tfClear,
-    amSelect: amSelect, autoFreeze: autoFreeze, autoReset: autoReset, autoSummaryTest: autoSummaryTest, autoToggleExp: autoToggleExp, autoMore: autoMore,
+    amSelect: amSelect, toggleExplain: toggleExplain, autoFreeze: autoFreeze, autoReset: autoReset, autoSummaryTest: autoSummaryTest, autoToggleExp: autoToggleExp, autoMore: autoMore,
     riskCalc: riskCalc, toggleDisc: toggleDisc,
     aiSuggest: aiSuggest, aiKey: aiKey, aiPick: aiPick, aiNext: aiNext, aiSugHideLater: aiSugHideLater,
     analyze: analyze, render: render,
