@@ -1640,51 +1640,33 @@
   }
 
   function aStat(label, val, cls) { return '<div class="am-st"><span>' + label + '</span><b class="' + (cls || '') + '">' + val + '</b></div>'; }
-  // One position card: side colour (green long / red short), P&L, a stop→target gauge, the four price levels
-  // (stop in red, target in green) and the opening details — always visible, nothing to expand.
-  function aFrac(t, p) {
-    var tot = t.dir === 'long' ? t.target - t.stop : t.stop - t.target;
-    if (!(tot > 0) || p == null) return null;
-    var v = (t.dir === 'long' ? p - t.stop : t.stop - p) / tot * 100;
-    return Math.max(0, Math.min(100, v));
-  }
-  function aLv(cls, label, price, sub) {
-    return '<div class="am-lv ' + cls + '"><span>' + label + '</span><b>' + fmt(price, '$') + '</b>' + (sub ? '<em>' + sub + '</em>' : '') + '</div>';
-  }
+  // One simulated position, drawn exactly like a card of the manual "my trades" list (same grid, same size, same colours),
+  // without the manual action buttons, plus a details line: opened (time + price), duration, ratio, method.
   function aTradeRow(mode, t) {
     var open = t.status === 'open', long = t.dir === 'long';
     var px = open ? t.lastPrice : t.closePrice;
-    var pnl = open ? (long ? t.lastPrice - t.entry : t.entry - t.lastPrice) * t.shares : t.pnl;
-    var r = pnl != null && t.risk ? pnl / t.risk : null;
+    var abs = open ? (long ? px - t.entry : t.entry - px) * t.shares : t.pnl;
+    var pc = px != null ? (long ? px - t.entry : t.entry - px) / t.entry * 100 : null;
+    var cls = abs == null ? '' : (abs >= 0 ? 'pos' : 'neg');
     var dur = (open ? Date.now() : t.closeTs) - t.openTs;
-    var riskPct = Math.abs(t.entry - t.stop) / t.entry * 100, rewPct = Math.abs(t.target - t.entry) / t.entry * 100;
-    var chg = px != null ? (long ? px - t.entry : t.entry - px) / t.entry * 100 : null;
-    var state = open ? '<span class="am-state open">● פתוחה</span>' : (t.exitType === 'target' ? '<span class="am-state win">🎯 הגיעה ליעד</span>' : '<span class="am-state loss">🛑 נעצרה בסטופ</span>');
-    var ef = aFrac(t, t.entry), pf = aFrac(t, px);
-    var gauge = ef == null ? '' : '<div class="am-gauge">' +
-      '<i class="am-g-pin entry" style="right:' + ef.toFixed(1) + '%" title="כניסה"></i>' +
-      (pf != null ? '<i class="am-g-pin now" style="right:' + pf.toFixed(1) + '%" title="' + (open ? 'מחיר נוכחי' : 'יציאה') + '"></i>' : '') + '</div>';
+    var exitTxt = open ? '' : (t.exitType === 'target' ? '🎯 הגיעה ליעד' : '🛑 נעצרה בסטופ');
     var why = (t.why && t.why.length) ? '<ul class="am-why">' + t.why.map(function (w) { return '<li>' + esc(w) + '</li>'; }).join('') + '</ul>' : '';
-    return '<div class="am-tr ' + t.dir + (open ? '' : ' closed') + '">' +
-      '<div class="am-tr-top">' +
-        '<div class="am-id"><b class="am-sym">' + esc(dispSym(t.sym)) + '</b><span class="am-dir ' + t.dir + '">' + (long ? '▲ לונג' : '▼ שורט') + '</span>' + state + '</div>' +
-        '<div class="am-pl ' + aCls(pnl) + '"><b>' + aMoney(pnl, true) + '</b><em>' + (r == null ? '' : (r >= 0 ? '+' : '−') + Math.abs(r).toFixed(2) + 'R') + (chg == null ? '' : ' · ' + (chg >= 0 ? '+' : '−') + Math.abs(chg).toFixed(2) + '%') + '</em></div>' +
+    return '<div class="trade-row am' + (open ? '' : ' closed') + '">' +
+      '<div><span class="tr-sym">' + esc(dispSym(t.sym)) + '</span>' +
+        '<br><span class="tr-dir ' + t.dir + '">' + (long ? 'לונג' : 'שורט') + '</span>' +
+        '<div class="tr-sub">' + t.shares.toLocaleString('en-US') + ' מניות · שווי ' + fmtM(t.shares * t.entry, '$') + '</div></div>' +
+      '<div><div class="tr-cell-label">כניסה</div>' + fmt(t.entry, '$') + '</div>' +
+      '<div><div class="tr-cell-label">' + (open ? 'מחיר נוכחי' : 'מחיר סגירה') + '</div>' + fmt(px, '$') + '</div>' +
+      '<div><div class="tr-cell-label">סטופ / יעד</div>' + fmt(t.stop, '$') + ' / ' + fmt(t.target, '$') + '</div>' +
+      '<div><div class="tr-cell-label">רווח/הפסד' + (exitTxt ? ' · ' + exitTxt : '') + '</div><span class="tr-pnl ' + cls + '">' + (abs == null ? '--' : fmtM(abs, '$', true) + (pc == null ? '' : ' (' + pct(pc) + ')')) + '</span></div>' +
+      '<div class="am-xtra">' +
+        '<div><span class="tr-cell-label">נפתחה</span><b>' + aDate(t.openTs) + '</b><em>במחיר ' + fmt(t.entry, '$') + '</em></div>' +
+        (open ? '' : '<div><span class="tr-cell-label">נסגרה</span><b>' + aDate(t.closeTs) + '</b><em>במחיר ' + fmt(t.closePrice, '$') + '</em></div>') +
+        '<div><span class="tr-cell-label">משך העסקה</span><b>' + aDur(dur) + '</b></div>' +
+        '<div><span class="tr-cell-label">יחס</span><b>1:' + aNum(t.rr, 1) + '</b><em>סיכון ' + aMoney(t.risk) + '</em></div>' +
+        '<div><span class="tr-cell-label">שיטה</span><b>' + esc(t.setupHe || t.setup || '--') + '</b>' + (t.score != null ? '<em>ציון ' + t.score + '/100</em>' : '') + '</div>' +
+        why +
       '</div>' +
-      gauge +
-      '<div class="am-lvls">' +
-        aLv('stop', '🛑 סטופ', t.stop, '−' + riskPct.toFixed(1) + '%') +
-        aLv('entry', 'כניסה', t.entry, '') +
-        aLv('now', open ? 'מחיר נוכחי' : 'מחיר יציאה', px, '') +
-        aLv('tp', '🎯 יעד', t.target, '+' + rewPct.toFixed(1) + '%') +
-      '</div>' +
-      '<div class="am-open">' +
-        '<div class="am-ob main"><small>נפתחה</small><b>' + aDate(t.openTs) + '</b><em>במחיר ' + fmt(t.entry, '$') + '</em></div>' +
-        (open ? '<div class="am-ob"><small>משך</small><b>' + aDur(dur) + '</b></div>'
-              : '<div class="am-ob main"><small>נסגרה</small><b>' + aDate(t.closeTs) + '</b><em>במחיר ' + fmt(t.closePrice, '$') + ' · ' + aDur(dur) + '</em></div>') +
-        '<div class="am-ob"><small>כמות</small><b>' + t.shares.toLocaleString('en-US') + '</b><em>מניות</em></div>' +
-        '<div class="am-ob"><small>סיכון</small><b>' + aMoney(t.risk) + '</b><em>יחס 1:' + aNum(t.rr, 1) + '</em></div>' +
-        '<div class="am-ob"><small>שיטה</small><b>' + esc(t.setupHe || t.setup || '--') + '</b>' + (t.score != null ? '<em>ציון ' + t.score + '/100</em>' : '') + '</div>' +
-      '</div>' + why +
     '</div>';
   }
   function autoPanel(mode) {
@@ -1705,13 +1687,10 @@
         aStat('שווי תיק', aMoney(s.equity), '') +
         aStat('רווח כולל', aMoney(s.equity - s.startEquity, true), aCls(s.equity - s.startEquity)) +
         aStat('היום', aMoney(s.todayPnl, true), aCls(s.todayPnl)) +
-        aStat('ממומש / צף', aMoney(s.realized, true) + ' / ' + aMoney(s.unrealized, true), '') +
-        aStat('אחוז הצלחה', s.winRate != null ? s.winRate + '% (' + s.wins + '/' + s.closedCount + ')' : '--', '') +
-        aStat('R ממוצע', s.avgR != null ? aNum(s.avgR) : '--', aCls(s.avgR)) +
-        aStat('פקטור רווח', s.profitFactor == null ? (s.closedCount ? '∞' : '--') : aNum(s.profitFactor), '') +
+        aStat('עסקאות מרוויחות', String(s.wins), s.wins ? 'pos' : '') +
+        aStat('עסקאות מפסידות', String(s.losses), s.losses ? 'neg' : '') +
+        aStat('אחוזי הצלחה', s.winRate != null ? s.winRate + '%' : '--', '') +
         aStat('משך ממוצע', s.avgDurationDays != null ? s.avgDurationDays + ' ימים' : '--', '') +
-        aStat('ירידה מקסימלית', aMoney(-s.maxDrawdown), s.maxDrawdown ? 'neg' : '') +
-        aStat('חשיפה', aMoney(s.exposure) + ' · ' + s.longs + '▲ ' + s.shorts + '▼', '') +
       '</div>';
     html += '<div class="am-sec">פוזיציות פתוחות (' + d.open.length + ')</div>';
     html += d.open.length ? '<div class="am-list">' + d.open.map(function (t) { return aTradeRow(mode, t); }).join('') + '</div>' : '<div class="sf-empty">אין פוזיציות פתוחות.</div>';

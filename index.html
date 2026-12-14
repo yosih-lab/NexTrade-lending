@@ -3202,7 +3202,7 @@
     .am-btn.on { border-color:#fbbf24; color:#fbbf24; }
     .am-btn.danger:hover { border-color:var(--red); color:var(--red); }
     .am-btn.more { align-self:center; }
-    .am-stats { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:.4rem; }
+    .am-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.4rem; }
     .am-st { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:.45rem .5rem; display:flex; flex-direction:column; gap:.15rem; min-width:0; }
     .am-st span { font-size:.62rem; color:var(--text-muted); font-weight:700; }
     .am-st b { font-size:.82rem; font-weight:900; color:#fff; direction:ltr; text-align:right; overflow-wrap:anywhere; }
@@ -3210,46 +3210,14 @@
     .am-mkt { font-size:.74rem; font-weight:800; padding:.4rem .7rem; border-radius:9px; border:1px solid; line-height:1.5; }
     .am-mkt.open { color:#4ade80; background:rgba(38,166,154,.12); border-color:rgba(38,166,154,.45); }
     .am-mkt.closed { color:#fbbf24; background:rgba(251,191,36,.09); border-color:rgba(251,191,36,.4); }
-    .am-list { display:flex; flex-direction:column; gap:.6rem; }
-    .am-tr { background:var(--surface); border:1px solid var(--border); border-radius:12px; border-right:5px solid var(--border); overflow:hidden; padding:.7rem .85rem .75rem; display:flex; flex-direction:column; gap:.6rem; }
-    .am-tr.long { border-right-color:var(--green); background:linear-gradient(270deg,rgba(38,166,154,.10),var(--surface) 38%); }
-    .am-tr.short { border-right-color:var(--red); background:linear-gradient(270deg,rgba(239,83,80,.10),var(--surface) 38%); }
-    .am-tr.closed { opacity:.93; }
-    .am-tr-top { display:flex; justify-content:space-between; align-items:center; gap:.6rem; flex-wrap:wrap; }
-    .am-id { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; }
-    .am-sym { font-size:1.12rem; font-weight:900; color:#fff; letter-spacing:.02em; }
-    .am-dir { font-size:.76rem; font-weight:900; padding:.18rem .6rem; border-radius:999px; border:1px solid; }
-    .am-dir.long { color:#4ade80; background:rgba(38,166,154,.18); border-color:rgba(38,166,154,.6); }
-    .am-dir.short { color:#ff6b68; background:rgba(239,83,80,.18); border-color:rgba(239,83,80,.6); }
-    .am-state { font-size:.68rem; font-weight:800; color:var(--text-muted); }
-    .am-state.open { color:#fbbf24; }
-    .am-state.win { color:var(--green); }
-    .am-state.loss { color:var(--red); }
-    .am-pl { text-align:left; direction:ltr; display:flex; flex-direction:column; align-items:flex-start; line-height:1.15; }
-    .am-pl b { font-size:1.15rem; font-weight:900; color:#fff; }
-    .am-pl em { font-style:normal; font-size:.68rem; font-weight:800; color:var(--text-muted); }
-    .am-pl.pos b { color:var(--green); } .am-pl.neg b { color:var(--red); }
-    .am-gauge { position:relative; height:8px; border-radius:6px; background:linear-gradient(270deg,rgba(239,83,80,.55),rgba(255,255,255,.08) 50%,rgba(38,166,154,.55)); margin:.15rem 0 .1rem; }
-    .am-g-pin { position:absolute; top:50%; width:12px; height:12px; border-radius:50%; transform:translate(50%,-50%); border:2px solid #0b0e17; }
-    .am-g-pin.entry { background:#9fb4d9; }
-    .am-g-pin.now { background:#fff; box-shadow:0 0 0 2px rgba(255,255,255,.35); }
-    .am-lvls { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.4rem; }
-    .am-lv { border-radius:9px; padding:.4rem .55rem; background:rgba(255,255,255,.04); border:1px solid var(--border); display:flex; flex-direction:column; gap:.1rem; min-width:0; }
-    .am-lv span { font-size:.64rem; font-weight:800; color:var(--text-muted); }
-    .am-lv b { font-size:.95rem; font-weight:900; color:#fff; direction:ltr; text-align:right; }
-    .am-lv em { font-style:normal; font-size:.64rem; font-weight:800; direction:ltr; text-align:right; }
-    .am-lv.stop { background:rgba(239,83,80,.12); border-color:rgba(239,83,80,.55); }
-    .am-lv.stop span, .am-lv.stop b, .am-lv.stop em { color:#ff7a77; }
-    .am-lv.tp { background:rgba(38,166,154,.13); border-color:rgba(38,166,154,.55); }
-    .am-lv.tp span, .am-lv.tp b, .am-lv.tp em { color:#4ade80; }
-    .am-open { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:.45rem .9rem; padding-top:.55rem; border-top:1px dashed var(--border); }
-    .am-ob { display:flex; flex-direction:column; gap:.05rem; min-width:0; }
-    .am-ob small { font-size:.62rem; font-weight:700; color:var(--text-muted); }
-    .am-ob b { font-size:.8rem; font-weight:800; color:#fff; }
-    .am-ob em { font-style:normal; font-size:.68rem; font-weight:700; color:#9fb4d9; }
-    .am-ob.main { grid-column:span 2; }
-    .am-ob.main b { direction:rtl; }
-    .am-why { margin:0; padding:0 1rem 0 0; font-size:.7rem; color:var(--text-muted); line-height:1.6; }
+    .am-list { display:flex; flex-direction:column; }
+    .trade-row.am.closed { opacity:.94; }
+    .trade-row.am .am-xtra { grid-column:1 / -1; display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:.4rem .9rem; padding-top:.55rem; margin-top:.1rem; border-top:1px dashed var(--border); }
+    .am-xtra > div { display:flex; flex-direction:column; gap:.05rem; min-width:0; }
+    .am-xtra b { font-size:.8rem; font-weight:800; color:#fff; }
+    .am-xtra em { font-style:normal; font-size:.68rem; font-weight:700; color:#9fb4d9; }
+    .am-why { grid-column:1 / -1; margin:.1rem 0 0; padding:0 1rem 0 0; font-size:.7rem; color:var(--text-muted); line-height:1.6; }
+    @media (min-width:761px) { .am-panel { max-width:700px; } .trade-row.am { grid-template-columns:1.3fr 1fr 1fr 1.4fr 1.25fr; } }
     .am-setups { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:.4rem; }
     .am-su { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:.45rem .6rem; display:flex; flex-direction:column; gap:.1rem; }
     .am-su b { font-size:.8rem; color:#fff; }
@@ -3263,9 +3231,6 @@
       .am-big { font-size:.95rem; }
       .am-sub, .am-sub2 { font-size:.58rem; }
       .am-stats { grid-template-columns:repeat(2,minmax(0,1fr)); }
-      .am-lvls { grid-template-columns:repeat(2,minmax(0,1fr)); }
-      .am-open { grid-template-columns:repeat(2,minmax(0,1fr)); }
-      .am-tr { padding:.6rem .65rem .65rem; }
     }
 
     /* ===== Right-align the signal rows / cards (Latin tickers were drifting to the left) ===== */
@@ -4059,7 +4024,7 @@
 <script src="stockpanel.js?v=20261122a"></script>
 <script src="drawing.js?v=20261019b"></script>
 <script src="features.js?v=20261018j"></script>
-<script src="signals.js?v=20261214c"></script>
+<script src="signals.js?v=20261214d"></script>
 <script src="plan-overlay.js?v=20261204a"></script>
 
 <!-- CHART SETTINGS MODAL (opened from the right-click "Settings..." menu item) -->
