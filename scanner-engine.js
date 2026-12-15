@@ -66,6 +66,7 @@
     bodySupMaxBelow: 0.08,  // ...and no more than 8% under price
     solidEntryBufPct: 0.0007, // solid pullback entry = SMA30 + 0.07% (rising back above the average)
     aggrStopBufPct: 0.02,   // AGGRESSIVE option: stop 2% beyond the last weekly candle (low for longs / high for shorts)
+    lowStopBufPct: 0.005,   // pullback long stop: 0.5% under the lowest low of the last two weekly candles (never closer than minStopPct)
     structStopMaxPct: 0.07, // a structure stop (below the previous resistance) is used only if it is within 7% of the entry (else the 6% minimum)
     aggrMaxRiskRatio: 0.8,  // ...offered only when its risk is <= 80% of the main stop's risk
     entryBufferPct: 0.0008, // pullback entry sits a hair (~0.08%, ≈10 cents on a $130 stock) ABOVE the support zone
@@ -769,6 +770,7 @@
     if (dir === 'long') {
       stop = stopRef - atrVal;
       if (entry - stop < entry * CFG.minStopPct) stop = entry * (1 - CFG.minStopPct);
+      var risk0 = entry - stop;   // the ATR / 6% stop: the reach of an explicit goal (the prior peak) is measured against it even when a tighter structure stop is used
       // Breakout longs: the stop goes BELOW the previous resistance (the level under the broken one), never closer than
       // the 6% minimum. A structure stop that would be more than twice as wide as the ATR stop is ignored.
       if (structStop != null) {
@@ -783,7 +785,7 @@
       });
       if (tgtLvl != null) target = Math.max(tgtLvl.price, min);
       // An explicit goal (e.g. the prior peak for a pullback) wins when it is at least ~1:2 away.
-      if (goal != null && goal >= min * (1 - CFG.targetSnapTol) && goal <= entry + CFG.maxTargetR * risk) { target = goal; tgtLvl = null; }
+      if (goal != null && goal >= min * (1 - CFG.targetSnapTol) && goal <= entry + CFG.maxTargetR * Math.max(risk, risk0)) { target = goal; tgtLvl = null; }
     } else {
       stop = stopRef + atrVal;
       // Shorts: a structure stop (2.5% above the recent weekly highs, never closer than the 6% minimum) replaces the
@@ -881,6 +883,8 @@
     var pump = pumpInfo(bars);
     var dump = pumpInfo(bars, true);
     var shortStructStop = Math.max(bars[n - 1].high, n > 1 ? bars[n - 2].high : 0) * (1 + (pump.pumped ? CFG.pumpStopBufPct : CFG.shortStopBufPct));
+    // pullback long stop by structure: just under the lowest low of the last two weekly candles, never closer than the 6% minimum
+    var pullLowStop = Math.min(bars[n - 1].low, n > 1 ? bars[n - 2].low : Infinity) * (1 - CFG.lowStopBufPct);
     // the previous resistance/support level under a breakout entry (>=2 touches, not the entry zone itself)
     function prevLevelBelow(e) {
       var best = null;
@@ -1113,7 +1117,7 @@
           }
           var solidE = sma30 * (1 + CFG.solidEntryBufPct);
           if (!isSmaBase && solidE > res.plan.entry * 1.003 && solidE <= price * 1.03) {
-            var stS = buildTrade('long', solidE, solidE, atrVal * CFG.retestStopAtr, levels, peak52 * (1 - CFG.peakTargetHaircut), null);
+            var stS = buildTrade('long', solidE, solidE, atrVal * CFG.retestStopAtr, levels, peak52 * (1 - CFG.peakTargetHaircut), pullLowStop);
             res.plan.solid = { entry: stS.entry, stop: stS.stop, target: stS.target, rr: stS.rr };
           }
           res.reasons.push('כניסה אגרסיבית: מיד על ' + (isSmaBase ? 'SMA30 ' : (aggBase.body ? 'תמיכת גופי הנרות (' + aggBase.touches + ' נגיעות) ' : 'התמיכה ')) + fmt(res.plan.entry) + ' (בלי נר אישור)' +
@@ -1381,7 +1385,7 @@
         stopDist = atrVal * CFG.retestStopAtr;
         goal = peak52 * (1 - CFG.peakTargetHaircut);
       }
-      var t = buildTrade(dir, entryPx, entryPx, stopDist, levels, goal, dir === 'short' ? shortStructStop : (kind === 'breakout' && dir === 'long' ? prevLevelBelow(entryPx) : null), dir === 'short' && pump.pumped);
+      var t = buildTrade(dir, entryPx, entryPx, stopDist, levels, goal, dir === 'short' ? shortStructStop : (kind === 'breakout' && dir === 'long' ? prevLevelBelow(entryPx) : (kind === 'pullback' && dir === 'long' ? pullLowStop : null)), dir === 'short' && pump.pumped);
       var p = {
         kind: kind, dir: dir, level: level, touches: touches,
         closes: closes, needed: CFG.holdCandles, stage: stage,
@@ -1472,7 +1476,7 @@
       var ranAway = Math.abs(px - entry) / entry > CFG.ranAwayPct;
       var goal = (dir === 'long' && r.setup === 'pullback') ? peak52 * (1 - CFG.peakTargetHaircut) : null;
       if (dir === 'long' && r.plan && r.plan.supplyZone) goal = lastPeakAbove(entry);
-      var t = buildTrade(dir, entry, stopRef, a, levels, goal, dir === 'short' ? shortStructStop : (r.setup === 'breakout_retest' ? prevLevelBelow(entry) : null), dir === 'short' && pump.pumped);
+      var t = buildTrade(dir, entry, stopRef, a, levels, goal, dir === 'short' ? shortStructStop : (r.setup === 'breakout_retest' ? prevLevelBelow(entry) : (dir === 'long' && r.setup === 'pullback' ? pullLowStop : null)), dir === 'short' && pump.pumped);
       r.entry = t.entry; r.stop = t.stop; r.target = t.target; r.rr = t.rr;
       if (t.targetTouches != null) r.reasons.push('יעד: רמת ' + (dir === 'long' ? 'התנגדות' : 'תמיכה') + ' חזקה ב-' + fmt(t.target) + ' (' + t.targetTouches + ' נגיעות)');
       // AGGRESSIVE OPTION: stop 2% beyond the last weekly candle when that is clearly tighter than the main stop.
