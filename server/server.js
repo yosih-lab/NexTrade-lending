@@ -18,7 +18,7 @@ const app     = express();
 // ("Exited with status 1"). They are logged with the full stack instead, so the cause is visible in the Render logs.
 // Errors during start-up (before the port is open) still exit, so a really broken deploy is not hidden.
 let _listening = false;
-const SERVER_BUILD = '20261214b';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
+const SERVER_BUILD = '20261216a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
 console.log('[NexTrade] build ' + SERVER_BUILD);
 process.on('unhandledRejection', (reason) => {
   console.error('[CRASH-GUARD] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
@@ -1556,6 +1556,8 @@ function pruneSignals() {
     if (_sigDismissed.has(s.key) || /=[FX]$|-USD$/i.test(s.sym || '')) return false;
     // Liquidity applies to EVERY signal, including already-published tracked entries: an illiquid stock is removed.
     if (!isIndexSym(s.sym || '') && !(s.avgTurnover != null && s.avgTurnover >= minTurnoverFor(s.sym || ''))) return false;
+    // A pullback "support" with a single touch is not a support (AMPL 18.85): such an entry, published by the previous logic, is withdrawn.
+    if (s.setup === 'pullback' && s.levelTouches === 1 && !s.exit) return false;
     if (s.tracked) {
       // A tracked entry must NOT vanish when conditions turn bad (price under SMA30, stop broken…):
       // that is exactly when the user needs the exit message. It leaves 3 days after its exit, or after TRACK_MAX_AGE.

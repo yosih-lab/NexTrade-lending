@@ -595,6 +595,30 @@
     return { price: l.price, touches: Math.max(countTouches(l, bars, atrVal), l.touches), raw: l.touches, lastIdx: l.lastIdx, hi: l.hi, lo: l.lo };
   }
 
+  // A lone spike (a single swing touch) is not a support. When the level nearest to price is that weak, the real support is
+  // the nearest level BELOW price that was touched at least touchSignificant times. A flipped resistance (a zone made of
+  // weekly highs, now under price) is drawn the way a trader draws it: through the two highest wick highs of the zone
+  // (AMPL: highs 17.89 / 17.84 -> support 17.87, 4 touches) instead of the swing-cluster average.
+  function strongSupportBelow(levels, price, bars, atrVal) {
+    var n = bars.length, from = Math.max(0, n - CFG.touchLookback), best = null;
+    levels.forEach(function (l) {
+      if (l.price >= price) return;
+      var c = counted(l, bars, atrVal);
+      if (c.touches < CFG.touchSignificant) return;
+      if (l.hiN >= 2 && !l.loN) {
+        var hs = [], lo = (l.lo != null ? l.lo : l.price) * 0.99, hi = (l.hi != null ? l.hi : l.price) * 1.03;
+        for (var i = from; i < n - 1; i++) { if (bars[i].high >= lo && bars[i].high <= hi) hs.push(bars[i].high); }
+        if (hs.length >= 2) {
+          hs.sort(function (a, b) { return b - a; });
+          var top = (hs[0] + hs[1]) / 2;
+          if (top > c.price && top < price) c = { price: top, touches: c.touches, raw: c.raw, lastIdx: c.lastIdx, hi: top, lo: c.lo };
+        }
+      }
+      if (!best || c.price > best.price) best = c;
+    });
+    return best;
+  }
+
   // Fibonacci confluence for a pullback: retracements (0.382/0.5/0.618/0.786) of the last up-leg
   // (lowest low in the 26 weeks before the 52-week peak -> that peak). Returns the retracement that falls
   // inside / right next to the support zone, or null. It is an EXTRA confirmation, never a gate.
@@ -1014,6 +1038,7 @@
       // (B) Pullback to a support confluence (SMA30 + historical support). If the pullback already reached and
       // bounced from a STRONGER zone below the nearest level, that zone is the support (see testedStrongerSupport).
       var sup = counted(testedStrongerSupport(levels, supNear || nearestLevelBelow(levels, price), bars, atrVal), bars, atrVal);
+      if (!sup || sup.touches < 2) sup = strongSupportBelow(levels, price, bars, atrVal);
       var nearSMAp = Math.abs(price - sma30) / sma30 <= CFG.nearLevel;
       var nearSup = sup && Math.abs(price - sup.price) / sup.price <= CFG.nearLevel;
       // A weekly LOW that touched the support / SMA30 in the last two candles is a touch whatever the close is; a green
