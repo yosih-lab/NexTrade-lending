@@ -596,6 +596,29 @@
     return { price: l.price, touches: Math.max(countTouches(l, bars, atrVal), l.touches), raw: l.touches, lastIdx: l.lastIdx, hi: l.hi, lo: l.lo };
   }
 
+  // A zone the LAST weekly candles pierced and held: the weekly low of the last two candles dipped clearly (>1%) under the nearest
+  // level and bounced, and that low sits on a horizontal zone made of at least 4 separate visits of weekly lows and highs
+  // (old support, flipped resistance, earlier retests). That zone - the mean of those wick extremes - is the support the trader
+  // draws, not the shallower level above it (HCSG: 23.71 from highs 23.91/23.65 and lows 23.75/23.55/23.57/23.80/23.74, instead of 24.45).
+  function testedWickZone(bars, atrVal, price, near) {
+    var n = bars.length;
+    if (n < 30 || !near) return null;
+    var L = Math.min(bars[n - 1].low, bars[n - 2].low);
+    if (!(L > 0) || L > near.price * 0.99 || L >= price) return null;
+    var tol = 0.01, from = Math.max(0, n - CFG.touchLookback), pts = [], eps = 0, lastI = -10, i;
+    for (i = from; i < n; i++) {
+      var inLow = bars[i].low >= L * (1 - tol) && bars[i].low <= L * (1 + tol);
+      var inHigh = i <= n - 3 && bars[i].high >= L * (1 - tol) && bars[i].high <= L * (1 + tol);
+      if (inLow) pts.push(bars[i].low);
+      if (inHigh) pts.push(bars[i].high);
+      if (inLow || inHigh) { if (i - lastI > 1) eps++; lastI = i; }
+    }
+    if (eps < 4 || eps < (near.touches || 0)) return null;
+    var zp = pts.reduce(function (s, x) { return s + x; }, 0) / pts.length;
+    if (!(zp < price)) return null;
+    for (i = Math.max(0, n - 8); i < n; i++) { if (bars[i].close < zp - Math.max(zp * CFG.levelTol, CFG.lostAtr * (atrVal || 0))) return null; }
+    return { price: zp, touches: eps, raw: eps, lastIdx: n - 1, hi: zp, lo: zp, loN: 0, hiN: 2, wick: true };
+  }
   // A lone spike (a single swing touch) is not a support. When the level nearest to price is that weak, the real support is
   // the nearest level BELOW price that was touched at least touchSignificant times. A flipped resistance (a zone made of
   // weekly highs, now under price) is drawn the way a trader draws it: through the two highest wick highs of the zone
@@ -951,6 +974,8 @@
       // The level price is closest to (either side, within nearLevel): a support being tested right now
       // may sit a hair ABOVE the last close (a wick-pierce), so "nearest below" alone would skip it.
       var supNear = nearLevelAny(levels, price, bars, atrVal);
+      var wickZone = testedWickZone(bars, atrVal, price, supNear || counted(nearestLevelBelow(levels, price), bars, atrVal));
+      if (wickZone) supNear = wickZone;
 
       // A trade already published (stored levels) is re-checked against the resistance-ahead rule, so a stale
       // "active entry" signal turns into the plan that is actually in progress.
@@ -989,7 +1014,8 @@
       // (A) Breakout + 5-candle hold + retest of a flipped resistance. Only for a FRESH breakout: once a
       // broken level has held for many weeks it is simply an established SUPPORT, and coming back to it
       // is a "return to support" (handled below), not a breakout retest.
-      var resLvl = refineFlipLevel(nearestLevelBelow(levels, price), bars, 'high'); // the level just under price = possible flipped resistance
+      var resLvl = wickZone || refineFlipLevel(nearestLevelBelow(levels, price), bars, 'high'); // the level just under price = possible flipped resistance
+      var wzExtra = { peakGoal: true, wick: true };   // a tested wick zone: the target is the last weekly peak (>= 1:2 away), like a broken supply zone
       if (resLvl && resLvl.price > price) resLvl = nearestLevelBelow(levels, price);
       // RESISTANCE-AHEAD RULE: if another resistance sits above this entry BEFORE the 1:2 point (price is likely to
       // stall there), the trade has no room. Wait instead for the break of the HIGHEST such resistance
@@ -1025,7 +1051,7 @@
           res.direction = 'long'; res.setup = 'breakout_retest';
           res.level = resLvl.price; res.levelTouches = resLvl.touches;
           res.reasons.push('פריצה' + (bo.qualityBreakout ? ' איכותית' : '') + ' מעל ' + fmt(resLvl.price) + ' + ' + bo.heldCount + ' נרות מעל + ריטסט');
-          res.plan = makePlan('breakout', 'long', resLvl.price, resLvl.touches, bo.heldCount, 'entry');
+          res.plan = makePlan('breakout', 'long', resLvl.price, resLvl.touches, bo.heldCount, 'entry', wickZone ? wzExtra : undefined);
           return finalizeEntry(res, 'long', resLvl.price, resLvl.price, atrVal * CFG.retestStopAtr, price);
         }
         // A breakout level far below price is not a retest candidate when a nearer support is being tested.
@@ -1034,7 +1060,7 @@
           res.direction = 'long'; res.setup = 'breakout_retest'; res.status = 'watch';
           res.level = resLvl.price; res.levelTouches = resLvl.touches;
           res.reasons.push('פריצה אושרה (' + bo.heldCount + ' נרות) — להמתין לריטסט של ' + fmt(resLvl.price));
-          res.plan = makePlan('breakout', 'long', resLvl.price, resLvl.touches, bo.heldCount, 'await_retest');
+          res.plan = makePlan('breakout', 'long', resLvl.price, resLvl.touches, bo.heldCount, 'await_retest', wickZone ? wzExtra : undefined);
           return finalizeWatch(res, resLvl.price, price);
         }
       }
@@ -1475,7 +1501,7 @@
       }
       var ranAway = Math.abs(px - entry) / entry > CFG.ranAwayPct;
       var goal = (dir === 'long' && r.setup === 'pullback') ? peak52 * (1 - CFG.peakTargetHaircut) : null;
-      if (dir === 'long' && r.plan && r.plan.supplyZone) goal = lastPeakAbove(entry);
+      if (dir === 'long' && r.plan && (r.plan.supplyZone || r.plan.wick)) goal = lastPeakAbove(entry);
       var t = buildTrade(dir, entry, stopRef, a, levels, goal, dir === 'short' ? shortStructStop : (r.setup === 'breakout_retest' ? prevLevelBelow(entry) : (dir === 'long' && r.setup === 'pullback' ? pullLowStop : null)), dir === 'short' && pump.pumped);
       r.entry = t.entry; r.stop = t.stop; r.target = t.target; r.rr = t.rr;
       if (t.targetTouches != null) r.reasons.push('יעד: רמת ' + (dir === 'long' ? 'התנגדות' : 'תמיכה') + ' חזקה ב-' + fmt(t.target) + ' (' + t.targetTouches + ' נגיעות)');
