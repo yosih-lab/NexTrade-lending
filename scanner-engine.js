@@ -42,6 +42,7 @@
     minStopPct: 0.06,       // the stop is never closer than 6% of the entry price (weekly chart needs room for a normal wick)
     shortStopBufPct: 0.025, // short stop = 2.5% above the highest high of the last two weekly candles (when tighter than the ATR stop)
     pumpMinPct: 0.10,       // DUMP (mirror, for longs): a drop of >= 10% (highest high -> trough low) inside pumpLookback weeks...
+    sharpBodyRatio: 0.6,    // SHARP FALL: each of two consecutive bearish weekly candles has a body >= 60% of its range
     rallyShortMinPct: 0.07, // RALLY INTO RESISTANCE (for shorts): a rise of >= 7%, from the lowest low of the last pumpLookback weeks to the peak
     rallyVolWeeks: 13,      // ...the rally weeks must trade above the average volume of the 13 weeks (3 months) before the rally
     rallyVolRatio: 1.0,
@@ -67,6 +68,12 @@
     solidEntryBufPct: 0.0007, // solid pullback entry = SMA30 + 0.07% (rising back above the average)
     aggrStopBufPct: 0.02,   // AGGRESSIVE option: stop 2% beyond the last weekly candle (low for longs / high for shorts)
     lowStopBufPct: 0.005,   // pullback long stop: 0.5% under the lowest low of the last two weekly candles (never closer than minStopPct)
+    flipZoneTol: 0.01,      // weekly highs/lows within +-1% of each other belong to one horizontal zone
+    flipZoneVisits: 4,      // ...and the zone needs >= 4 separate visits in the last 52 weeks
+    flipZoneMaxDist: 0.12,  // ...within 12% of price
+    shortStopHH1Pct: 0.01,  // short after a pump: the stop is also kept 1% above the highest weekly high of the last 8 weeks
+    shortStopWeeks: 8,
+    shortStopMaxPct: 0.12,
     structStopMaxPct: 0.07, // a structure stop (below the previous resistance) is used only if it is within 7% of the entry (else the 6% minimum)
     aggrMaxRiskRatio: 0.8,  // ...offered only when its risk is <= 80% of the main stop's risk
     entryBufferPct: 0.0008, // pullback entry sits a hair (~0.08%, ≈10 cents on a $130 stock) ABOVE the support zone
@@ -424,7 +431,38 @@
   // down = true is the mirror image for LONGS: a fast drop (>= pumpMinPct) on bearish candles with expanding volume;
   // a long toward support waits for a weekly doji / green candle. For longs that candle IS the confirmation (the entry
   // is taken on it); for shorts a full extra week after the stall is required.
+  // SHARP FALL (for longs): two consecutive STRONG bearish weekly candles (body >= 60% of the range) that together fell >= pumpMinPct
+  // (GILD: 175.26 -> 153.60 in two weeks). Price is racing toward the support: the long waits for a stall (weekly doji / green candle)
+  // ON the support, exactly like the volume-based dump gate - whatever the volume ratio was (GILD: 1.07x, just under the 1.1x line).
+  function sharpFall(bars) {
+    var n = bars.length;
+    if (n < CFG.pumpLookback + 8) return null;
+    var strongRed = function (b) { var rg = b.high - b.low || 1e-9; return b.close < b.open && (b.open - b.close) / rg >= CFG.sharpBodyRatio; };
+    for (var i = n - 1; i >= Math.max(1, n - 4); i--) {
+      var a = bars[i - 1], b = bars[i];
+      if (!strongRed(a) || !strongRed(b)) continue;
+      var drop = 1 - b.close / a.open;
+      if (drop < CFG.pumpMinPct) continue;
+      var stall = -1, kind = null;
+      for (var j = i + 1; j < n; j++) {
+        var c = bars[j], rg = c.high - c.low || 1e-9;
+        if (c.close > c.open) { stall = j; kind = 'green'; }
+        else if (Math.abs(c.close - c.open) / rg <= CFG.stallBodyRatio) { stall = j; kind = 'doji'; }
+        if (stall >= 0) break;
+      }
+      return {
+        pumped: true, sharp: true, rallyPct: drop, rallyLow: a.open, peakIdx: i, peakHigh: b.low, peakTime: b.time, weeks: 2, volRatio: 0,
+        stallIdx: stall, stallKind: kind, stallTime: stall >= 0 ? bars[stall].time : null, confirmed: stall >= 0
+      };
+    }
+    return null;
+  }
   function pumpInfo(bars, down) {
+    var r = pumpInfoCore(bars, down);
+    if (down && !r.pumped) { var sf = sharpFall(bars); if (sf) return sf; }
+    return r;
+  }
+  function pumpInfoCore(bars, down) {
     var n = bars.length, none = { pumped: false };
     if (n < CFG.pumpLookback + 8) return none;
     var hi = function (i) { return down ? bars[i].low : bars[i].high; };
@@ -596,6 +634,43 @@
     return { price: l.price, touches: Math.max(countTouches(l, bars, atrVal), l.touches), raw: l.touches, lastIdx: l.lastIdx, hi: l.hi, lo: l.lo };
   }
 
+  // A horizontal zone made of WEEKLY EXTREMES (highs and lows) the way a trader draws a line through them: all the highs / lows
+  // within +-1% of each other, counted as separate visits (a run of consecutive weeks is one visit), at least 4 visits in the
+  // last 52 weeks. The line is the mean of those extremes. side 'below': the nearest such zone UNDER price (a flipped resistance /
+  // old support, for a long); 'above': the nearest one OVER price (for a short). Unlike swing levels it does not depend on a
+  // swing pivot, so a zone like GILD 153 (highs 153.13 / 152.55 / 153.23 / 152.74 + lows) is found next to a lone 157 swing high.
+  function flipZone(bars, price, side, atrVal, testL) {
+    var n = bars.length;
+    if (n < 30 || !(price > 0)) return null;
+    var from = Math.max(0, n - CFG.touchLookback), pts = [], i, k;
+    for (i = from; i < n; i++) {
+      pts.push({ i: i, p: bars[i].low });
+      if (i <= n - 3) pts.push({ i: i, p: bars[i].high });   // the highs of the two newest candles are not a level yet
+    }
+    var best = null, tol = CFG.flipZoneTol, lim = CFG.flipZoneMaxDist;
+    pts.forEach(function (c) {
+      var below = side === 'below';
+      if (below ? !(c.p < price * 0.999 && c.p >= price * (1 - lim)) : !(c.p > price * 1.001 && c.p <= price * (1 + lim))) return;
+      var mem = pts.filter(function (x) { return x.p >= c.p * (1 - tol) && x.p <= c.p * (1 + tol); });
+      var weeks = mem.map(function (x) { return x.i; }).sort(function (a, b) { return a - b; }), eps = 0, last = -10;
+      for (k = 0; k < weeks.length; k++) { if (weeks[k] - last > 1) eps++; last = weeks[k]; }
+      if (eps < CFG.flipZoneVisits) return;
+      var sum = 0, lo = Infinity, hi = -Infinity;
+      mem.forEach(function (x) { sum += x.p; if (x.p < lo) lo = x.p; if (x.p > hi) hi = x.p; });
+      var mean = sum / mem.length;
+      if (below ? !(mean < price) : !(mean > price)) return;
+      // testL: only a zone that the lowest low of the last two candles dipped into (or just under) and bounced from
+      if (testL != null && !(testL >= mean * 0.985 && testL <= mean * 1.005)) return;
+      if (!best || (below ? mean > best.price : mean < best.price) || (Math.abs(mean - best.price) / best.price < 0.004 && eps > best.touches)) best = { price: mean, touches: eps, raw: eps, lastIdx: n - 1, hi: hi, lo: lo, loN: 0, hiN: 2, wick: true };
+    });
+    if (!best) return null;
+    // held: no weekly close beyond the zone (by more than max(2%, 0.3 ATR)) in the last 8 candles
+    var slack = Math.max(best.price * CFG.levelTol, CFG.lostAtr * (atrVal || 0));
+    for (i = Math.max(0, n - 8); i < n - 1; i++) {
+      if (side === 'below' ? bars[i].close < best.price - slack : bars[i].close > best.price + slack) return null;
+    }
+    return best;
+  }
   // A zone the LAST weekly candles pierced and held: the weekly low of the last two candles dipped clearly (>1%) under the nearest
   // level and bounced, and that low sits on a horizontal zone made of at least 4 separate visits of weekly lows and highs
   // (old support, flipped resistance, earlier retests). That zone - the mean of those wick extremes - is the support the trader
@@ -823,6 +898,8 @@
         if (l.price <= min * (1 + CFG.targetSnapTol) && l.price >= entry - CFG.maxTargetR * risk && (tgtLvl == null || l.price > tgtLvl.price)) tgtLvl = l;
       });
       if (tgtLvl != null) target = Math.min(tgtLvl.price, min);
+      // An explicit goal (the last weekly trough) wins when it is at least ~1:2 away.
+      if (goal != null && goal <= min * (1 + CFG.targetSnapTol) && goal >= entry - CFG.maxTargetR * risk) { target = goal; tgtLvl = null; }
     }
     var rr = risk > 0 ? Math.round(Math.abs(target - entry) / risk * 10) / 10 : CFG.rrTarget;
     return { entry: entry, stop: stop, target: target, rr: rr, risk: risk, targetTouches: tgtLvl ? tgtLvl.touches : null };
@@ -906,6 +983,14 @@
     var pump = pumpInfo(bars);
     var dump = pumpInfo(bars, true);
     var shortStructStop = Math.max(bars[n - 1].high, n > 1 ? bars[n - 2].high : 0) * (1 + (pump.pumped ? CFG.pumpStopBufPct : CFG.shortStopBufPct));
+    // after a rally into resistance the invalidation is the highest weekly high of the last two months (IPGP 76.9 -> 77.7, CAR 149.5 -> 151);
+    // used only while it is within shortStopMaxPct of the entry (a far-away high would make the trade meaningless)
+    var hh8 = 0;
+    for (var hq = Math.max(0, n - CFG.shortStopWeeks); hq < n; hq++) { if (bars[hq].high > hh8) hh8 = bars[hq].high; }
+    function shortStructFor(e) {
+      var hx = hh8 * (1 + CFG.shortStopHH1Pct);
+      return (pump.pumped && hx <= e * (1 + CFG.shortStopMaxPct)) ? Math.max(shortStructStop, hx) : shortStructStop;
+    }
     // pullback long stop by structure: just under the lowest low of the last two weekly candles, never closer than the 6% minimum
     var pullLowStop = Math.min(bars[n - 1].low, n > 1 ? bars[n - 2].low : Infinity) * (1 - CFG.lowStopBufPct);
     // the previous resistance/support level under a breakout entry (>=2 touches, not the entry zone itself)
@@ -974,7 +1059,17 @@
       // The level price is closest to (either side, within nearLevel): a support being tested right now
       // may sit a hair ABOVE the last close (a wick-pierce), so "nearest below" alone would skip it.
       var supNear = nearLevelAny(levels, price, bars, atrVal);
-      var wickZone = testedWickZone(bars, atrVal, price, supNear || counted(nearestLevelBelow(levels, price), bars, atrVal));
+      // A horizontal zone of weekly highs/lows with >= 4 separate visits (GILD 153) beats a swing level with fewer touches (157, 1 touch) or
+      // one that lies further below price; a pierced-and-held wick zone (HCSG) is the fallback.
+      var nbLvl = nearestLevelBelow(levels, price), wickZone = null;
+      var lowTwo = Math.min(bars[n - 1].low, bars[n - 2].low);
+      var fzT = flipZone(bars, price, 'below', atrVal, lowTwo);          // a zone the last wicks just tested
+      if (fzT && breakoutRetest(bars, fzT.price, 'above').held) wickZone = fzT;
+      else if (!nbLvl || nbLvl.touches < CFG.touchSignificant) {
+        var fzN = flipZone(bars, price, 'below', atrVal);
+        if (fzN && breakoutRetest(bars, fzN.price, 'above').held) wickZone = fzN;   // only a zone that really was broken and held 5+ weekly closes
+      }
+      if (!wickZone) wickZone = testedWickZone(bars, atrVal, price, supNear || counted(nbLvl, bars, atrVal));
       if (wickZone) supNear = wickZone;
 
       // A trade already published (stored levels) is re-checked against the resistance-ahead rule, so a stale
@@ -1258,20 +1353,30 @@
       // price rallying up into a flipped support: use the densest cluster of weekly lows above it when it is nearer
       var cluLvl = lowCluster(bars, price, supLvl ? supLvl.price : price * 1.15);
       if (cluLvl && (!supLvl || cluLvl.price < supLvl.price)) supLvl = cluLvl;
+      // a weak flipped level (< 3 touches) right under a stronger zone (>= 4 visits of weekly highs/lows) is not the retest line:
+      // IPGP 68.8 (2 touches) sat 3.8% below the 71.4 zone that was broken on 19/10 and is the real resistance
+      var fzS = flipZone(bars, price, 'above', atrVal), strongAbove = null;
+      levels.forEach(function (l) {
+        if (l.price > price && l.price <= price * (1 + CFG.flipZoneMaxDist) && l.touches >= CFG.touchSignificant && (!strongAbove || l.price < strongAbove.price)) strongAbove = l;
+      });
+      if (supLvl && (supLvl.raw != null ? supLvl.raw : supLvl.touches) < CFG.touchSignificant) {
+        var swapTo = fzS && strongAbove ? (fzS.price <= strongAbove.price ? fzS : strongAbove) : (fzS || strongAbove);
+        if (swapTo && swapTo.price > supLvl.price) supLvl = swapTo;
+      }
       if (supLvl) {
         var bd = breakoutRetest(bars, supLvl.price, 'below');
         if (bd.held && bd.retesting) {
           res.direction = 'short'; res.setup = 'breakdown_retest';
           res.level = supLvl.price; res.levelTouches = supLvl.touches;
           res.reasons.push('שבירה מתחת ' + fmt(supLvl.price) + ' + ' + bd.heldCount + ' נרות מתחת + ריטסט מלמטה' + (vol.expanding ? ' | נפח מתרחב מחזק שורט' : ''));
-          res.plan = makePlan('breakdown', 'short', supLvl.price, supLvl.touches, bd.heldCount, 'entry');
+          res.plan = makePlan('breakdown', 'short', supLvl.price, supLvl.touches, bd.heldCount, 'entry', { troughGoal: true });
           return finalizeEntry(res, 'short', supLvl.price, supLvl.price, Math.max(atrVal * CFG.retestStopAtr, supLvl.price * CFG.minStopPct), price);
         }
         if (bd.held && !bd.retesting) {
           res.direction = 'short'; res.setup = 'breakdown_retest'; res.status = 'watch';
           res.level = supLvl.price; res.levelTouches = supLvl.touches;
           res.reasons.push('שבירה אושרה (' + bd.heldCount + ' נרות) — להמתין לריטסט מלמטה של ' + fmt(supLvl.price));
-          res.plan = makePlan('breakdown', 'short', supLvl.price, supLvl.touches, bd.heldCount, 'await_retest');
+          res.plan = makePlan('breakdown', 'short', supLvl.price, supLvl.touches, bd.heldCount, 'await_retest', { troughGoal: true });
           if (pump.pumped && !pump.confirmed) { res.plan.pumpWait = pumpPayload(); res.disq.push('pump_wait'); res.reasons.push(pumpText()); }
           return finalizeWatch(res, supLvl.price, price);
         }
@@ -1399,19 +1504,26 @@
       for (var pi2 = Math.max(0, n - CFG.peakLookback); pi2 < n; pi2++) { if (bars[pi2].high > m) m = bars[pi2].high; }
       return m > e * 1.02 ? m : null;
     }
+    // the lowest weekly low of the last peakLookback weeks, when it lies clearly below e (target of a breakdown retest short)
+    function lastTroughBelow(e) {
+      var m = Infinity;
+      for (var ti = Math.max(0, n - CFG.peakLookback); ti < n; ti++) { if (bars[ti].low < m) m = bars[ti].low; }
+      return m < e * 0.98 ? m : null;
+    }
     // "Plan" signal: the level-based trade the user must WAIT for: break -> 5 closes beyond -> retest -> entry.
     // Carries the progress so the app can show a stepper, chart overlay and stage alerts.
     function makePlan(kind, dir, level, touches, closes, stage, extra) {
       var stopDist = Math.max(atrVal * CFG.retestStopAtr, dir === 'short' ? level * CFG.minStopPct : 0);
       var entryPx = (extra && extra.entryPx) ? extra.entryPx : level, goal = null;
       if (extra && extra.peakGoal) goal = lastPeakAbove(entryPx);
+      if (extra && extra.troughGoal && dir === 'short') goal = lastTroughBelow(entryPx);
       if (kind === 'pullback') {
         // buy a hair ABOVE the support zone (exactly on it for a candle-body support); stop = 0.75 ATR (never < 6%) under that entry; target = prior peak
         entryPx = level * (1 + (extra && extra.body ? 0 : CFG.entryBufferPct));
         stopDist = atrVal * CFG.retestStopAtr;
         goal = peak52 * (1 - CFG.peakTargetHaircut);
       }
-      var t = buildTrade(dir, entryPx, entryPx, stopDist, levels, goal, dir === 'short' ? shortStructStop : (kind === 'breakout' && dir === 'long' ? prevLevelBelow(entryPx) : (kind === 'pullback' && dir === 'long' ? pullLowStop : null)), dir === 'short' && pump.pumped);
+      var t = buildTrade(dir, entryPx, entryPx, stopDist, levels, goal, dir === 'short' ? shortStructFor(entryPx) : (kind === 'breakout' && dir === 'long' ? prevLevelBelow(entryPx) : (kind === 'pullback' && dir === 'long' ? pullLowStop : null)), dir === 'short' && pump.pumped);
       var p = {
         kind: kind, dir: dir, level: level, touches: touches,
         closes: closes, needed: CFG.holdCandles, stage: stage,
@@ -1427,7 +1539,8 @@
           if (res.reasons.indexOf(fibTxt) === -1) res.reasons.push(fibTxt);
         }
       }
-      if (kind === 'pullback' && dir === 'long' && dump.pumped && !dump.confirmed) {
+      var retestLong = kind === 'breakout' && dir === 'long' && (stage === 'entry' || stage === 'await_retest');
+      if (((kind === 'pullback' && dir === 'long') || retestLong) && dump.pumped && !dump.confirmed) {
         // an aggressive entry on the support touch is the user's explicit choice: it stays visible, with a warning
         if (extra && extra.aggrEntry) p.dumpWarn = dumpPayload(); else p.pumpWait = dumpPayload();
         if (!(extra && extra.aggrEntry)) {
@@ -1449,26 +1562,29 @@
       return { rallyPct: Math.round(pump.rallyPct * 1000) / 10, weeks: pump.weeks, volRatio: Math.round(pump.volRatio * 100) / 100, peakHigh: pump.peakHigh, stall: pump.stallIdx >= 0 ? { kind: pump.stallKind, time: pump.stallTime } : null, confirmed: pump.confirmed };
     }
     function dumpText() {
-      var head = 'המחיר ירד ' + Math.round(dump.rallyPct * 100) + '% ב-' + dump.weeks + ' שבועות בנרות חזקים ובמחזורים מתרחבים (x' + dump.volRatio.toFixed(1) + ') — ';
+      var head = dump.sharp
+        ? 'המחיר ירד ' + Math.round(dump.rallyPct * 100) + '% בשני נרות שבועיים חזקים ברצף בדרך לתמיכה — '
+        : 'המחיר ירד ' + Math.round(dump.rallyPct * 100) + '% ב-' + dump.weeks + ' שבועות בנרות חזקים ובמחזורים מתרחבים (x' + dump.volRatio.toFixed(1) + ') — ';
       if (dump.stallIdx < 0) return head + 'לא נכנסים ללונג עד לעצירה במחיר: נר שבועי דוג׳י / ירוק. רק שבוע אחרי העצירה יינתן אישור כניסה';
       return head + 'זוהתה עצירה (' + ({ green: 'נר ירוק', doji: 'נר דוג׳י' })[dump.stallKind] + ' ' + dump.stallTime + ') — להמתין לשבוע אישור נוסף בלי שפל חדש מתחת ' + fmt(dump.peakHigh) + '. רק אז אישור כניסה';
     }
     function dumpPayload() {
-      return { down: true, rallyPct: Math.round(dump.rallyPct * 1000) / 10, weeks: dump.weeks, volRatio: Math.round(dump.volRatio * 100) / 100, peakHigh: dump.peakHigh, stall: dump.stallIdx >= 0 ? { kind: dump.stallKind, time: dump.stallTime } : null, confirmed: dump.confirmed };
+      return { down: true, sharp: !!dump.sharp, rallyPct: Math.round(dump.rallyPct * 1000) / 10, weeks: dump.weeks, volRatio: Math.round(dump.volRatio * 100) / 100, peakHigh: dump.peakHigh, stall: dump.stallIdx >= 0 ? { kind: dump.stallKind, time: dump.stallTime } : null, confirmed: dump.confirmed };
     }
     function finalizeEntry(r, dir, entry, stopRef, a, px) {
-      // DUMP gate (mirror of the pump gate): no pullback long into a fast, high-volume drop until it stalls + one confirming week.
-      if (dir === 'long' && r.setup === 'pullback' && dump.pumped && !dump.confirmed) {
+      // DUMP gate (mirror of the pump gate): no pullback / breakout-retest long into a fast drop until it stalls + one confirming week.
+      var retestOrPull = r.setup === 'pullback' || r.setup === 'breakout_retest';
+      if (dir === 'long' && retestOrPull && dump.pumped && !dump.confirmed) {
         r.status = 'watch';
         r.entry = r.stop = r.target = null; r.aggr = null;
         if (r.disq.indexOf('pump_wait') === -1) r.disq.push('pump_wait');
-        r.reasons.push(dumpText());
+        var dTxt2 = dumpText(); if (r.reasons.indexOf(dTxt2) === -1) r.reasons.push(dTxt2);
         if (r.plan) { r.plan.stage = 'await_reversal'; r.plan.pumpWait = dumpPayload(); }
         var alD = alertFor(entry, px);
         r.alertLevel = alD.level; r.alertSide = alD.side;
         return r;
       }
-      if (dir === 'long' && r.setup === 'pullback' && dump.pumped && dump.confirmed) r.reasons.push('אחרי ירידה של ' + Math.round(dump.rallyPct * 100) + '% — נר העצירה (' + dump.stallTime + ') אישר את הכניסה ללונג');
+      if (dir === 'long' && retestOrPull && dump.pumped && dump.confirmed) r.reasons.push('אחרי ירידה של ' + Math.round(dump.rallyPct * 100) + '% — נר העצירה (' + dump.stallTime + ') אישר את הכניסה ללונג');
       // PUMP gate: no short entry into a fast, high-volume rally until it stalls and one confirming week has passed.
       if (dir === 'short' && pump.pumped && !pump.confirmed && px < sma30) {
         r.status = 'watch';
@@ -1502,7 +1618,8 @@
       var ranAway = Math.abs(px - entry) / entry > CFG.ranAwayPct;
       var goal = (dir === 'long' && r.setup === 'pullback') ? peak52 * (1 - CFG.peakTargetHaircut) : null;
       if (dir === 'long' && r.plan && (r.plan.supplyZone || r.plan.wick)) goal = lastPeakAbove(entry);
-      var t = buildTrade(dir, entry, stopRef, a, levels, goal, dir === 'short' ? shortStructStop : (r.setup === 'breakout_retest' ? prevLevelBelow(entry) : (dir === 'long' && r.setup === 'pullback' ? pullLowStop : null)), dir === 'short' && pump.pumped);
+      if (dir === 'short' && r.plan && r.plan.troughGoal) goal = lastTroughBelow(entry);
+      var t = buildTrade(dir, entry, stopRef, a, levels, goal, dir === 'short' ? shortStructFor(entry) : (r.setup === 'breakout_retest' ? prevLevelBelow(entry) : (dir === 'long' && r.setup === 'pullback' ? pullLowStop : null)), dir === 'short' && pump.pumped);
       r.entry = t.entry; r.stop = t.stop; r.target = t.target; r.rr = t.rr;
       if (t.targetTouches != null) r.reasons.push('יעד: רמת ' + (dir === 'long' ? 'התנגדות' : 'תמיכה') + ' חזקה ב-' + fmt(t.target) + ' (' + t.targetTouches + ' נגיעות)');
       // AGGRESSIVE OPTION: stop 2% beyond the last weekly candle when that is clearly tighter than the main stop.

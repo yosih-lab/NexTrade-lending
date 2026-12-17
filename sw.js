@@ -1,5 +1,5 @@
 // NexTrade Service Worker — PWA offline support
-var CACHE = 'nextrade-v174';
+var CACHE = 'nextrade-v175';
 var STATIC = [
   '/',
   '/index.html',

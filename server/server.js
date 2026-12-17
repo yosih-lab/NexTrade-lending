@@ -18,7 +18,7 @@ const app     = express();
 // ("Exited with status 1"). They are logged with the full stack instead, so the cause is visible in the Render logs.
 // Errors during start-up (before the port is open) still exit, so a really broken deploy is not hidden.
 let _listening = false;
-const SERVER_BUILD = '20261216c';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
+const SERVER_BUILD = '20261217a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
 console.log('[NexTrade] build ' + SERVER_BUILD);
 process.on('unhandledRejection', (reason) => {
   console.error('[CRASH-GUARD] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
@@ -1420,7 +1420,7 @@ function noShortSym(sym) { return /\.TA$/i.test(sym || ''); }
 // or later; pullback plans have no candle count. Earlier stages would sit on the board for weeks.
 function planDue(p) {
   if (!p || p.kind === 'pullback') return true;
-  return p.stage === 'await_retest' || p.stage === 'entry' || (p.stage === 'holding' && (p.closes || 0) >= (p.needed || 5) - 1);
+  return p.stage === 'await_retest' || p.stage === 'await_reversal' || p.stage === 'entry' || (p.stage === 'holding' && (p.closes || 0) >= (p.needed || 5) - 1);
 }
 // Yahoo quotes TASE stocks in agorot (currency ILA) — divide by 100 to get ₪ turnover.
 function currencyDivisor(sym, currency) { return (sym.endsWith('.TA') && currency !== 'ILS') ? 100 : 1; }
@@ -1558,6 +1558,9 @@ function pruneSignals() {
     if (!isIndexSym(s.sym || '') && !(s.avgTurnover != null && s.avgTurnover >= minTurnoverFor(s.sym || ''))) return false;
     // A pullback "support" with a single touch is not a support (AMPL 18.85): such an entry, published by the previous logic, is withdrawn.
     if (s.setup === 'pullback' && s.levelTouches === 1 && !s.exit) return false;
+    // A short retest entry built on a weak (<= 2 touch) level under a strong zone (IPGP 68.84 under the 71.4 zone) is withdrawn;
+    // the scan republishes it as a plan at the real zone.
+    if (s.setup === 'breakdown_retest' && s.direction === 'short' && s.levelTouches != null && s.levelTouches <= 2 && s.tracked && !s.exit) return false;
     if (s.tracked) {
       // A tracked entry must NOT vanish when conditions turn bad (price under SMA30, stop broken…):
       // that is exactly when the user needs the exit message. It leaves 3 days after its exit, or after TRACK_MAX_AGE.

@@ -852,6 +852,7 @@
     if (p.stage === 'approach') return bd ? 'מתקרב לתמיכה — טרם נשברה' : 'מתקרב להתנגדות — טרם נפרצה';
     if (p.stage === 'holding') return p.closes >= p.needed - 1 ? 'נר ' + p.needed + ' מתוך ' + p.needed + ' מתהווה' : 'נר ' + Math.min(p.closes, p.needed) + ' מתוך ' + p.needed;
     if (p.stage === 'await_retest') return p.pumpWait ? 'ממתין לעצירה במחיר' : 'ממתין לריטסט';
+    if (p.stage === 'await_reversal') return 'ממתין לעצירה + נר אישור';
     if (p.stage === 'entry') return 'אפשר להיכנס';
     return '';
   }
@@ -865,7 +866,7 @@
     if (p.pumpWait) {
       var pw = p.pumpWait, kindHe = { red: 'נר שבועי אדום', doji: 'נר שבועי דוג׳י', sma30: 'דחייה מ-SMA30', green: 'נר שבועי ירוק' };
       if (pw.down) {
-        msg = '🚫 אל תיכנס ללונג — המחיר ירד ' + pw.rallyPct + '% ב-' + pw.weeks + ' שבועות בנרות חזקים ובמחזורים מתרחבים, וסביר שימשיך דרך התמיכה ' + lvl + '. ' +
+        msg = '🚫 אל תיכנס ללונג — המחיר ירד ' + pw.rallyPct + '% ' + (pw.sharp ? 'בשני נרות שבועיים חזקים ברצף בדרך לתמיכה' : 'ב-' + pw.weeks + ' שבועות בנרות חזקים ובמחזורים מתרחבים') + ', וסביר שימשיך דרך התמיכה ' + lvl + '. ' +
           (pw.stall
             ? 'זוהתה עצירה (' + kindHe[pw.stall.kind] + ' · ' + pw.stall.time + ') — ממתינים לשבוע אישור נוסף בלי שפל חדש מתחת ' + fmt(pw.peakHigh, s.curr) + '. רק אז אישור כניסה.'
             : 'ממתינים לעצירה: נר שבועי דוג׳י / ירוק. רק שבוע אחרי העצירה יינתן אישור כניסה.');
