@@ -1145,7 +1145,9 @@ async function loadTASEUniverse(force) {
 //   STATE
 // ============================================
 var currentSymbol   = localStorage.getItem('nt_lastSymbol') || '';
-var currentTF       = '1D';
+var TF_ALLOWED      = ['1H', '4H', '8H', '1D', '1W', '1M', '1Q', '3M', '6M'];
+// the chart opens on the timeframe it was last left on (saved whenever the user picks one)
+var currentTF       = (function () { var v = null; try { v = localStorage.getItem('nt_lastTF'); } catch (e) {} return TF_ALLOWED.indexOf(v) !== -1 ? v : '1D'; })();
 var chartInstance   = null;
 var volInstance     = null;
 var lineSeries      = null;
@@ -3003,8 +3005,15 @@ async function loadChart(symbol, tf, preserveZoom) {
 // ============================================
 //   TIMEFRAME SWITCHER
 // ============================================
+function syncTfButtons() {
+  document.querySelectorAll('.tf-btn').forEach(function(b) { b.classList.remove('active'); });
+  document.querySelectorAll('.m-tf-strip button, [id^="mtf-"]').forEach(function(b) { b.classList.remove('active'); });
+  var b1 = document.getElementById('tf-' + currentTF); if (b1) b1.classList.add('active');
+  var b2 = document.getElementById('mtf-' + currentTF); if (b2) b2.classList.add('active');
+}
 function setTimeframe(tf, btn) {
   currentTF = tf;
+  try { if (TF_ALLOWED.indexOf(tf) !== -1) localStorage.setItem('nt_lastTF', tf); } catch (e) {}
   document.querySelectorAll('.tf-btn').forEach(function(b) { b.classList.remove('active'); });
   if (btn) btn.classList.add('active');
   // sync both topbar and mobile strip
@@ -4049,6 +4058,8 @@ async function init() {
     console.log('[NexTrade] Cards loaded.');
     
     console.log('[NexTrade] Loading chart for:', currentSymbol, currentTF);
+    syncTfButtons();
+    if (typeof updateMSymSwitch === 'function') { try { updateMSymSwitch(); } catch (e) {} }
     if (!currentSymbol && watchlist.length) {
       currentSymbol = watchlist[0];
     }
