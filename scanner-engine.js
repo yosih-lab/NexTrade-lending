@@ -74,6 +74,8 @@
     shortStopHH1Pct: 0.01,  // short after a pump: the stop is also kept 1% above the highest weekly high of the last 8 weeks
     shortStopWeeks: 8,
     shortStopMaxPct: 0.12,
+    smaStopBufPct: 0.01,    // breakout-retest long: stop 1% under SMA30 when SMA30 is below the last two weekly lows
+    smaStopMinPct: 0.03,    // ...but never tighter than 3% of the entry
     structStopMaxPct: 0.07, // a structure stop (below the previous resistance) is used only if it is within 7% of the entry (else the 6% minimum)
     aggrMaxRiskRatio: 0.8,  // ...offered only when its risk is <= 80% of the main stop's risk
     entryBufferPct: 0.0008, // pullback entry sits a hair (~0.08%, ≈10 cents on a $130 stock) ABOVE the support zone
@@ -871,7 +873,10 @@
       var risk0 = entry - stop;   // the ATR / 6% stop: the reach of an explicit goal (the prior peak) is measured against it even when a tighter structure stop is used
       // Breakout longs: the stop goes BELOW the previous resistance (the level under the broken one), never closer than
       // the 6% minimum. A structure stop that would be more than twice as wide as the ATR stop is ignored.
-      if (structStop != null) {
+      if (structStop != null && forceStruct) {
+        // an explicit protective station (SMA30) decides the stop, even when it is tighter than the 6% minimum
+        if (structStop < entry) stop = structStop;
+      } else if (structStop != null) {
         var candS = Math.min(structStop, entry * (1 - CFG.minStopPct));
         if (entry - candS <= 2 * (entry - stop) && entry - candS <= entry * CFG.structStopMaxPct) stop = candS;
       }
@@ -992,6 +997,16 @@
       return (pump.pumped && hx <= e * (1 + CFG.shortStopMaxPct)) ? Math.max(shortStructStop, hx) : shortStructStop;
     }
     // pullback long stop by structure: just under the lowest low of the last two weekly candles, never closer than the 6% minimum
+    // BREAKOUT-RETEST long: when SMA30 lies BELOW the last two weekly lows it is the deeper protective station (ED: SMA30 111.53 under the 112.95
+    // low, and under the 0.5 Fibonacci level): the stop goes 1% under SMA30, even if that is tighter than the 6% minimum (never under 3%).
+    function smaProtectStop(e) {
+      if (!(sma30 > 0) || !(sma30 < e) || n < 3) return null;
+      var low2 = Math.min(bars[n - 1].low, bars[n - 2].low);
+      if (!(sma30 < low2)) return null;
+      var s = sma30 * (1 - CFG.smaStopBufPct);
+      var d = e - s;
+      return (d >= e * CFG.smaStopMinPct && d <= e * CFG.structStopMaxPct) ? s : null;   // 3%..7% of the entry; a far SMA30 is no tight protection
+    }
     var pullLowStop = Math.min(bars[n - 1].low, n > 1 ? bars[n - 2].low : Infinity) * (1 - CFG.lowStopBufPct);
     // the previous resistance/support level under a breakout entry (>=2 touches, not the entry zone itself)
     function prevLevelBelow(e) {
@@ -1516,6 +1531,8 @@
       var stopDist = Math.max(atrVal * CFG.retestStopAtr, dir === 'short' ? level * CFG.minStopPct : 0);
       var entryPx = (extra && extra.entryPx) ? extra.entryPx : level, goal = null;
       if (extra && extra.peakGoal) goal = lastPeakAbove(entryPx);
+      if (kind === 'breakout' && dir === 'long' && !goal) goal = lastPeakAbove(entryPx);   // breakout-retest long: the target is the last weekly peak
+      var smaSt = (kind === 'breakout' && dir === 'long') ? smaProtectStop(entryPx) : null;
       if (extra && extra.troughGoal && dir === 'short') goal = lastTroughBelow(entryPx);
       if (kind === 'pullback') {
         // buy a hair ABOVE the support zone (exactly on it for a candle-body support); stop = 0.75 ATR (never < 6%) under that entry; target = prior peak
@@ -1523,7 +1540,7 @@
         stopDist = atrVal * CFG.retestStopAtr;
         goal = peak52 * (1 - CFG.peakTargetHaircut);
       }
-      var t = buildTrade(dir, entryPx, entryPx, stopDist, levels, goal, dir === 'short' ? shortStructFor(entryPx) : (kind === 'breakout' && dir === 'long' ? prevLevelBelow(entryPx) : (kind === 'pullback' && dir === 'long' ? pullLowStop : null)), dir === 'short' && pump.pumped);
+      var t = buildTrade(dir, entryPx, entryPx, stopDist, levels, goal, dir === 'short' ? shortStructFor(entryPx) : (kind === 'breakout' && dir === 'long' ? (smaSt != null ? smaSt : prevLevelBelow(entryPx)) : (kind === 'pullback' && dir === 'long' ? pullLowStop : null)), dir === 'short' ? pump.pumped : smaSt != null);
       var p = {
         kind: kind, dir: dir, level: level, touches: touches,
         closes: closes, needed: CFG.holdCandles, stage: stage,
@@ -1619,7 +1636,12 @@
       var goal = (dir === 'long' && r.setup === 'pullback') ? peak52 * (1 - CFG.peakTargetHaircut) : null;
       if (dir === 'long' && r.plan && (r.plan.supplyZone || r.plan.wick)) goal = lastPeakAbove(entry);
       if (dir === 'short' && r.plan && r.plan.troughGoal) goal = lastTroughBelow(entry);
-      var t = buildTrade(dir, entry, stopRef, a, levels, goal, dir === 'short' ? shortStructFor(entry) : (r.setup === 'breakout_retest' ? prevLevelBelow(entry) : (dir === 'long' && r.setup === 'pullback' ? pullLowStop : null)), dir === 'short' && pump.pumped);
+      var brLong = dir === 'long' && r.setup === 'breakout_retest';
+      if (brLong && goal == null) goal = lastPeakAbove(entry);
+      var smaSt2 = brLong ? smaProtectStop(entry) : null;
+      var t = buildTrade(dir, entry, stopRef, a, levels, goal, dir === 'short' ? shortStructFor(entry) : (r.setup === 'breakout_retest' ? (smaSt2 != null ? smaSt2 : prevLevelBelow(entry)) : (dir === 'long' && r.setup === 'pullback' ? pullLowStop : null)), dir === 'short' ? pump.pumped : smaSt2 != null);
+      if (smaSt2 != null) r.reasons.push('סטופ ' + fmt(t.stop) + ' — מתחת לממוצע 30 (' + fmt(sma30) + '), תחנת ההגנה העמוקה מהשפל השבועי האחרון');
+      if (brLong && goal != null && t.target === goal) r.reasons.push('יעד: השיא השבועי האחרון ' + fmt(goal));
       r.entry = t.entry; r.stop = t.stop; r.target = t.target; r.rr = t.rr;
       if (t.targetTouches != null) r.reasons.push('יעד: רמת ' + (dir === 'long' ? 'התנגדות' : 'תמיכה') + ' חזקה ב-' + fmt(t.target) + ' (' + t.targetTouches + ' נגיעות)');
       // AGGRESSIVE OPTION: stop 2% beyond the last weekly candle when that is clearly tighter than the main stop.
