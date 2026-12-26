@@ -1493,8 +1493,19 @@
   // Empty selection = all stocks. In "my trades" it narrows the open trades (and each market's summary boxes), in
   // "history" the closed ones; the portfolio overview (donuts and win/lose boxes) always covers every trade.
   var _tfT = { sel: {}, open: false }, _tfH = { sel: {}, open: false };
-  function tfState() { return activeTab === 'history' ? _tfH : _tfT; }
+  // paper / shadow keep their own filter, so picking stocks in one mode does not touch the others
+  var _tfA = { paper: { sel: {}, open: false }, shadow: { sel: {}, open: false } };
+  function autoMode() { return (activeTab === 'trades' && isAdmin() && amSel() !== 'manual') ? amSel() : null; }
+  function tfState() { var m = autoMode(); return m ? _tfA[m] : (activeTab === 'history' ? _tfH : _tfT); }
   function tfSymbols() {
+    var am = autoMode();
+    if (am) {
+      var d = _auto.data && _auto.data.modes && _auto.data.modes[am], seenA = {}, outA = [];
+      if (!d) return [];
+      d.open.concat(d.closed).forEach(function (t) { if (!seenA[t.sym]) { seenA[t.sym] = true; outA.push(t); } });
+      outA.sort(function (a, b) { return dispSym(a.sym) < dispSym(b.sym) ? -1 : 1; });
+      return outA;
+    }
     var seen = {}, out = [], want = activeTab === 'history' ? 'closed' : 'open';
     loadTrades().forEach(function (t) {
       if (t.status !== want || seen[t.sym]) return;
@@ -1617,12 +1628,37 @@
   }
   function aNum(n, d) { return n == null || isNaN(n) ? '--' : Number(n).toFixed(d == null ? 2 : d); }
 
+  // Profit summary of the MANUAL trades: realized (closed positions) + floating (open ones at the live price), and today's
+  // realized result. Dollars and shekels are never added together: US trades are $, Israeli trades are ₪.
+  function manualSummary() {
+    var g = { us: { total: 0, today: 0, any: false }, il: { total: 0, today: 0, any: false } };
+    var todayStr = new Date().toDateString(), todayHe = new Date().toLocaleDateString('he-IL'), open = 0;
+    loadTrades().forEach(function (t) {
+      var b = g[tGroup(t) === 'il' ? 'il' : 'us'];
+      b.any = true;
+      if (t.status === 'open') {
+        open++;
+        var lp = tradePnl(t, livePrice(t.sym));
+        if (lp.abs != null) b.total += lp.abs;
+        return;
+      }
+      var p = tClosedPnl(t);
+      b.total += p;
+      if (t.closeTs ? new Date(t.closeTs).toDateString() === todayStr : t.closeDate === todayHe) b.today += p;
+    });
+    var st = tradeStats();
+    return { us: g.us, il: g.il, open: open, rate: st.rate };
+  }
   function amTile(mode) {
     var sel = amSel() === mode, cls = 'am-tile' + (sel ? ' on' : '') + ' m-' + mode;
     var inner;
     if (mode === 'manual') {
-      var tr = loadTrades(), n = tr.filter(function (t) { return t.status === 'open'; }).length;
-      inner = '<div class="am-name">ידני</div><div class="am-big">' + n + '</div><div class="am-sub">עסקאות פתוחות</div><div class="am-sub2">לפי החלטתך</div>';
+      var ms = manualSummary();
+      inner = '<div class="am-name">ידני</div>' +
+        '<div class="am-big ' + aCls(ms.us.total) + '">' + aMoney(ms.us.total, true) + '</div>' +
+        '<div class="am-sub">היום <b class="' + aCls(ms.us.today) + '">' + aMoney(ms.us.today, true) + '</b></div>' +
+        (ms.il.any ? '<div class="am-sub2">₪ סה״כ <b class="' + aCls(ms.il.total) + '">' + aMoney(ms.il.total, true).replace('$', '₪') + '</b> · היום <b class="' + aCls(ms.il.today) + '">' + aMoney(ms.il.today, true).replace('$', '₪') + '</b></div>' : '') +
+        '<div class="am-sub2">' + ms.open + ' פתוחות · ' + (ms.rate != null ? ms.rate + '% הצלחה' : 'אין סגורות') + '</div>';
     } else {
       var d = _auto.data && _auto.data.modes && _auto.data.modes[mode], s = d && d.summary;
       if (!s) inner = '<div class="am-name">' + AM_NAMES[mode] + '</div><div class="am-big">--</div><div class="am-sub">' + (_auto.err ? 'שגיאת טעינה' : 'טוען…') + '</div>';
@@ -1693,12 +1729,17 @@
         aStat('אחוזי הצלחה', s.winRate != null ? s.winRate + '%' : '--', '') +
         aStat('משך ממוצע', s.avgDurationDays != null ? s.avgDurationDays + ' ימים' : '--', '') +
       '</div>';
-    html += '<div class="am-sec">פוזיציות פתוחות (' + d.open.length + ')</div>';
-    html += d.open.length ? '<div class="am-list">' + d.open.map(function (t) { return aTradeRow(mode, t); }).join('') + '</div>' : '<div class="sf-empty">אין פוזיציות פתוחות.</div>';
-    var lim = _auto.more[mode] || 40, closed = d.closed.slice(0, lim);
-    html += '<div class="am-sec">היסטוריה (' + s.closedCount + ')</div>';
+    // the stock filter (same combo box as "my trades"): narrows the open positions and the history; the figures above stay global
+    var fset = tfActiveSet();
+    var openL = fset ? d.open.filter(function (t) { return fset[t.sym]; }) : d.open;
+    var closedL = fset ? d.closed.filter(function (t) { return fset[t.sym]; }) : d.closed;
+    html += tfBar();
+    html += '<div class="am-sec">פוזיציות פתוחות (' + openL.length + ')</div>';
+    html += openL.length ? '<div class="am-list">' + openL.map(function (t) { return aTradeRow(mode, t); }).join('') + '</div>' : '<div class="sf-empty">אין פוזיציות פתוחות.</div>';
+    var lim = _auto.more[mode] || 40, closed = closedL.slice(0, lim);
+    html += '<div class="am-sec">היסטוריה (' + (fset ? closedL.length : s.closedCount) + ')</div>';
     html += closed.length ? '<div class="am-list">' + closed.map(function (t) { return aTradeRow(mode, t); }).join('') + '</div>' : '<div class="sf-empty">עדיין לא נסגרו עסקאות.</div>';
-    if (d.closed.length > lim) html += '<button type="button" class="am-btn more" onclick="NTSignals.autoMore(\'' + mode + '\')">הצג עוד</button>';
+    if (closedL.length > lim) html += '<button type="button" class="am-btn more" onclick="NTSignals.autoMore(\'' + mode + '\')">הצג עוד</button>';
     if (d.bySetup && d.bySetup.length) {
       html += '<div class="am-sec">תוצאות לפי שיטה</div><div class="am-setups">' + d.bySetup.slice().sort(function (a, b) { return b.pnl - a.pnl; }).map(function (x) {
         return '<div class="am-su"><b>' + esc(x.setupHe || x.setup) + '</b><span>' + x.n + ' עסקאות · ' + Math.round(x.wins / x.n * 100) + '% הצלחה</span><em class="' + aCls(x.pnl) + '">' + aMoney(x.pnl, true) + '</em></div>';

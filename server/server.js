@@ -18,7 +18,7 @@ const app     = express();
 // ("Exited with status 1"). They are logged with the full stack instead, so the cause is visible in the Render logs.
 // Errors during start-up (before the port is open) still exit, so a really broken deploy is not hidden.
 let _listening = false;
-const SERVER_BUILD = '20261222a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
+const SERVER_BUILD = '20261226a';   // bump together with scanner-engine.js changes: Render redeploys only when server/ changes
 console.log('[NexTrade] build ' + SERVER_BUILD);
 process.on('unhandledRejection', (reason) => {
   console.error('[CRASH-GUARD] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
@@ -648,6 +648,7 @@ async function seedAndStart() {
   if (NTScanner) {
     await loadSignalsFromDB();
     await loadAuto();
+    await loadPicks();
     autoPaperSync();
     setTimeout(() => { trackAutoTrades().catch(() => {}); }, 30000);
     setInterval(() => { trackAutoTrades().catch(e => console.error('[Auto] track:', e.message)); }, TRACK_CYCLE_MS);
@@ -849,8 +850,8 @@ app.post('/api/billing/checkout', requireAuth, async (req, res) => {
 });
 
 // ── SIGNALS ROUTE (plan-enforced delivery) ────────────────────────
-// The authoritative signal feed. Free users get delayed + capped signals;
-// premium users get everything in real time. Enforcement lives HERE, on the
+// The authoritative signal feed. Admin sees everything in real time; every other user gets at most 10 clear-trend entry
+// signals per rolling week (see signalsForPlan). Enforcement lives HERE, on the
 // server, so editing localStorage in the browser cannot unlock more.
 app.get('/api/signals', requireAuth, async (req, res) => {
   try {
@@ -858,7 +859,7 @@ app.get('/api/signals', requireAuth, async (req, res) => {
     const info = resolvePlan(user);
     // Kick a refresh if the store is stale (wakes a sleeping free-tier instance).
     if (NTScanner && Date.now() - _lastSigScan > SIG_CYCLE_MS) { scanSignalsChunk().catch(() => {}); }
-    const payload = signalsForPlan(info.tier);
+    const payload = signalsForPlan(info.tier, user && user.role === 'admin');
     res.setHeader('Cache-Control', 'private, no-cache');   // revalidate with the ETag → unchanged feed = tiny 304 instead of the full list
     res.json({
       plan: info.plan,
@@ -869,7 +870,7 @@ app.get('/api/signals', requireAuth, async (req, res) => {
       shown: payload.signals.length,
       delayedMs: payload.delayedMs,
       lastScan: _lastSigScan,
-      scannerResting: isWeekendIL(),
+      scannerResting: !anyScanOpen(),
       signals: payload.signals
     });
   } catch (e) {
@@ -1148,14 +1149,14 @@ async function pushNewEntry(sig) {
     tag: 'sig_' + dk,
     url: '/index.html?from=home&tab=signals'
   };
-  const visible = {};   // tier -> Set of signal keys that tier may see right now
+  const visible = {};   // audience ('admin' | 'user') -> Set of signal keys that audience may see right now
   for (const [uid, list] of Array.from(_pushSubs.entries())) {
     try {
       const user = await getUserById(uid);
       if (!user) { _pushSubs.delete(uid); continue; }
-      const tier = resolvePlan(user).tier;
-      if (!visible[tier]) visible[tier] = new Set(signalsForPlan(tier).signals.map(s => s.key));
-      if (!visible[tier].has(sig.key)) continue;
+      const audience = user.role === 'admin' ? 'admin' : 'user';
+      if (!visible[audience]) visible[audience] = new Set(signalsForPlan('premium', audience === 'admin').signals.map(s => s.key));
+      if (!visible[audience].has(sig.key)) continue;
       await pushToSubs(uid, list, payload);
     } catch (e) { console.error('[Push] user send error:', e.message); }
   }
@@ -1598,8 +1599,8 @@ function pruneSignals() {
 // The moment the stop is hit the signal gets exit={type:'stop'} so every client shows "exit now".
 let _trackBusy = false;
 async function trackOpenSignals() {
-  if (_trackBusy || !NTScanner || isWeekendIL()) return;
-  const open = _sigStore.filter(isTrackedOpen);
+  if (_trackBusy || !NTScanner || !anyScanOpen()) return;
+  const open = _sigStore.filter(s => isTrackedOpen(s) && symScanOpen(s.sym));
   if (!open.length) return;
   _trackBusy = true;
   try {
@@ -1630,42 +1631,47 @@ async function trackOpenSignals() {
   } finally { _trackBusy = false; }
 }
 
-// No trading on Saturday/Sunday (TASE and US both trade Mon–Fri) → the scanner rests.
-// Day is evaluated in Israel time. Override with SCAN_WEEKENDS=1 (e.g. for testing).
-function isWeekendIL() {
-  if (process.env.SCAN_WEEKENDS === '1') return false;
-  try {
-    const d = new Date().toLocaleDateString('en-US', { timeZone: 'Asia/Jerusalem', weekday: 'short' });
-    return d === 'Sat' || d === 'Sun';
-  } catch (e) { const g = new Date().getUTCDay(); return g === 0 || g === 6; }
+// Scanner hours, in ISRAEL time, per market: TASE stocks (.TA) 08:00–18:00, US stocks 15:00–24:00, Mon–Fri only. Outside its
+// window a market's symbols are neither scanned nor price-tracked; with every window closed the scanner does nothing at all.
+// SCAN_ALWAYS=1 (or the old SCAN_WEEKENDS=1) switches the limits off, e.g. for testing.
+const SCAN_HOURS = { tase: [8 * 60, 18 * 60], us: [15 * 60, 24 * 60] };
+function symMarketKind(sym) { return /\.TA$/i.test(sym || '') ? 'tase' : 'us'; }
+function scanOpen(kind) {
+  if (process.env.SCAN_ALWAYS === '1' || process.env.SCAN_WEEKENDS === '1') return true;
+  const t = nowIL(), h = SCAN_HOURS[kind];
+  if (t.wd === 'Sat' || t.wd === 'Sun') return false;
+  return t.min >= h[0] && t.min < h[1];
 }
+function symScanOpen(sym) { return scanOpen(symMarketKind(sym)); }
+function anyScanOpen() { return scanOpen('tase') || scanOpen('us'); }
 
 // Scan the next chunk of the universe. Called on a schedule and on-demand.
 async function scanSignalsChunk() {
   if (_scanBusy || !NTScanner) return;
-  if (isWeekendIL()) return;
+  if (!anyScanOpen()) return;
   _scanBusy = true;
   try {
     const universe = scanUniverse();
     if (!universe.length) return;
     const chunk = [];
-    // next SIG_CHUNK symbols that are not on the illiquid/no-data cooldown
+    // next SIG_CHUNK symbols that are not on the illiquid/no-data cooldown and whose market is inside its scanner hours
     const nowMs = Date.now();
     let steps = 0;
     while (chunk.length < SIG_CHUNK && steps < universe.length) {
       const s = universe[_scanOffset % universe.length];
       _scanOffset = (_scanOffset + 1) % universe.length;
       steps++;
+      if (!symScanOpen(s)) continue;
       const until = _illiquidUntil.get(s);
       if (until && until > nowMs) continue;
       chunk.push(s);
     }
-    // the two indices are checked on every cycle
-    INDEX_SYMS.forEach(s => { if (chunk.indexOf(s) === -1) chunk.push(s); });
+    // the two indices are checked on every cycle (each only inside its own market's hours)
+    INDEX_SYMS.forEach(s => { if (chunk.indexOf(s) === -1 && symScanOpen(s)) chunk.push(s); });
     // every forming-setup (plan) symbol is re-checked on EVERY cycle, so a card is confirmed, upgraded or retired within
     // minutes instead of waiting hours for the rotation to come round again
     const inChunk = new Set(chunk);
-    Object.keys(_sigByKey).forEach(k => { const o = _sigByKey[k]; if (o && o.planOnly && !o.tracked && o.sym && !inChunk.has(o.sym)) { inChunk.add(o.sym); chunk.push(o.sym); } });
+    Object.keys(_sigByKey).forEach(k => { const o = _sigByKey[k]; if (o && o.planOnly && !o.tracked && o.sym && !inChunk.has(o.sym) && symScanOpen(o.sym)) { inChunk.add(o.sym); chunk.push(o.sym); } });
 
     let added = 0;
     const newEntries = [];
@@ -1857,27 +1863,73 @@ app.post('/api/admin/signals/delete', requireAdmin, async (req, res) => {
   }
 });
 
-// Return signals a user is ENTITLED to, by tier:
-//   premium → everything, real-time.
-//   gold    → real-time, capped to GOLD_SIGNAL_MAX.
-//   free    → only signals older than FREE_DELAY (default 24h) AND capped to FREE_MAX,
-//             so tampering with the client cannot unlock fresh/extra signals.
-const FREE_DELAY_MS = parseInt(process.env.FREE_SIGNAL_DELAY_MS || String(24 * 3600 * 1000), 10);
-function signalsForPlan(tier) {
+// Return the signals a user may see.
+//   admin      → everything, real-time (plus the forming-setup cards).
+//   everyone else (a single flat payment, no tiers) → AT MOST 10 signals in any rolling 7 days, and only CLEAR trends:
+//             a long needs an uptrend with price above SMA30, a short a downtrend with price below SMA30 (no sideways / range reads).
+//             Only published ENTRY signals count. Once a signal is picked it stays picked for its week, so the board does not shuffle;
+//             a free slot is filled with the best remaining candidate (confirmed entry first, then reward/risk, then newest).
+//             Picks are shared by all non-admin users and persisted, so a restart does not re-roll them.
+const USER_WEEK_MAX = envInt('USER_WEEK_SIGNAL_MAX', 10);
+const USER_WEEK_MS = 7 * 24 * 3600 * 1000;
+const PICKS_FILE = path.join(__dirname, 'user-picks.json');
+const _picks = new Map();   // "SYM|direction" -> first-picked timestamp
+let _picksSaveT = null;
+function strongTrendSig(s) {
+  const px = s.lastPrice != null ? s.lastPrice : s.price;
+  if (s.sma30 == null || px == null) return false;
+  if (s.direction === 'long') return s.trendType === 'עלייה' && px > s.sma30;
+  if (s.direction === 'short') return s.trendType === 'ירידה' && px < s.sma30;
+  return false;
+}
+function schedulePicksSave() {
+  clearTimeout(_picksSaveT);
+  _picksSaveT = setTimeout(() => { savePicks().catch(e => console.error('[Picks] save error:', e.message)); }, 3000);
+}
+async function savePicks() {
+  const obj = {};
+  _picks.forEach((ts, k) => { obj[k] = ts; });
+  if (supabase) {
+    const { error } = await supabase.from('signals').upsert({ key: '__picks__', ts: 0, sym: '__picks__', payload: { key: '__picks__', picks: obj } }, { onConflict: 'key' });
+    if (error) console.error('[Picks] DB save error:', error.message);
+    return;
+  }
+  try { fs.writeFileSync(PICKS_FILE, JSON.stringify(obj)); } catch (e) {}
+}
+async function loadPicks() {
+  try {
+    let obj = {};
+    if (supabase) {
+      const { data, error } = await supabase.from('signals').select('payload').eq('key', '__picks__').maybeSingle();
+      if (error) { console.error('[Picks] DB load error:', error.message); return; }
+      obj = (data && data.payload && data.payload.picks) || {};
+    } else { try { obj = JSON.parse(fs.readFileSync(PICKS_FILE, 'utf8')); } catch (e) { obj = {}; } }
+    Object.keys(obj).forEach(k => { if (typeof obj[k] === 'number') _picks.set(k, obj[k]); });
+    console.log('[Picks] loaded', _picks.size, 'weekly picks');
+  } catch (e) { console.error('[Picks] load exception:', e.message); }
+}
+function userPicks(actionable) {
+  const now = Date.now();
+  let changed = false;
+  _picks.forEach((ts, k) => { if (now - ts > USER_WEEK_MS) { _picks.delete(k); changed = true; } });
+  const cands = actionable
+    .filter(s => s.tracked && !s.exit && !_picks.has(s.sym + '|' + s.direction) && s.ts >= now - USER_WEEK_MS && strongTrendSig(s))
+    .sort((a, b) => (Number(b.rr) || 0) - (Number(a.rr) || 0) || b.ts - a.ts);
+  for (const s of cands) {
+    if (_picks.size >= USER_WEEK_MAX) break;
+    _picks.set(s.sym + '|' + s.direction, now); changed = true;
+  }
+  if (changed) schedulePicksSave();
+  return actionable.filter(s => s.tracked && _picks.has(s.sym + '|' + s.direction));
+}
+function signalsForPlan(tier, admin) {
   pruneSignals();
-  // "Plan" signals (setup still forming, do NOT enter yet) never use up the actionable-signal quota.
+  // "Plan" signals (setup still forming, do NOT enter yet) never use up the weekly quota.
   const actionable = _sigStore.filter(s => !s.planOnly);
   const plans = _sigStore.filter(s => s.planOnly);
-  const total = actionable.length;
-  if (tier === 'premium') return { signals: actionable.concat(plans), total: total, delayedMs: 0, capped: false };
-  if (tier === 'gold') {
-    const max = TIERS.gold.signalMax;
-    return { signals: actionable.slice(0, max).concat(plans.slice(0, 10)), total: total, delayedMs: 0, capped: total > max };
-  }
-  const cutoff = Date.now() - FREE_DELAY_MS;
-  const eligible = actionable.filter(s => s.ts <= cutoff);
-  const max = TIERS.free.signalMax;
-  return { signals: eligible.slice(0, max).concat(plans.filter(s => s.ts <= cutoff).slice(0, 3)), total: total, delayedMs: FREE_DELAY_MS, capped: eligible.length > max || total > eligible.length };
+  if (admin) return { signals: actionable.concat(plans), total: actionable.length, delayedMs: 0, capped: false };
+  const picked = userPicks(actionable);
+  return { signals: picked.concat(plans.filter(strongTrendSig).slice(0, 10)), total: picked.length, delayedMs: 0, capped: false };
 }
 
 // ── ROUTES ────────────────────────────────────────────────────────
