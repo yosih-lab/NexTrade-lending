@@ -1981,6 +1981,8 @@
     // The risk tab already shows the full disclaimer in its red box - hide the bottom bar there.
     var discEl = document.getElementById('sfDisc');
     if (discEl) discEl.style.display = (activeTab === 'risk') ? 'none' : '';
+    var snEl = document.getElementById('ntScrollNav');
+    if (snEl) snEl.style.display = (activeTab === 'trades') ? 'flex' : 'none';
     if (activeTab === 'signals') {
       // While typing in the search box, only refresh the list (keeps focus/caret).
       var tfEl = document.getElementById('sigTextFilter');
@@ -3569,13 +3571,20 @@
   window.addEventListener('pageshow', enforceLock);
   window.addEventListener('focus', enforceLock);
 
+  function scrollBody(dir) {
+    var sb = document.getElementById('sfBody');
+    if (!sb) return;
+    var top = dir < 0 ? 0 : sb.scrollHeight;
+    try { sb.scrollTo({ top: top, behavior: 'smooth' }); } catch (e) { sb.scrollTop = top; }
+  }
+
   window.NTSignals = {
     onAppReady: onAppReady,
     show: show, hide: hide, setMode: setMode,
     switchTab: switchTab, openTradeModal: openTradeModal, tmCalc: tmCalc, tmFill: tmFill, tmConfirm: tmConfirm, tmClose: tmClose, closeTrade: closeTrade, toggleTradeChart: toggleTradeChart, syncNow: syncNow,
     openEditModal: openEditModal, emMode: emMode, emCalc: emCalc, emFillLive: emFillLive, emConfirm: emConfirm, emClose: emClose,
     cancelAlert: cancelAlert, pushBellClick: pushBellClick, pushEnable: pushEnable, pushDisable: pushDisable, pushTest: pushTest, tfToggleOpen: tfToggleOpen, tfToggle: tfToggle, tfAll: tfAll, tfClear: tfClear,
-    amSelect: amSelect, toggleExplain: toggleExplain, autoFreeze: autoFreeze, autoReset: autoReset, autoSummaryTest: autoSummaryTest, autoMore: autoMore,
+    amSelect: amSelect, scrollBody: scrollBody, toggleExplain: toggleExplain, autoFreeze: autoFreeze, autoReset: autoReset, autoSummaryTest: autoSummaryTest, autoMore: autoMore,
     riskCalc: riskCalc, toggleDisc: toggleDisc,
     aiSuggest: aiSuggest, aiKey: aiKey, aiPick: aiPick, aiNext: aiNext, aiSugHideLater: aiSugHideLater,
     analyze: analyze, render: render,

@@ -2722,6 +2722,12 @@
     .sf-bell-menu { position:absolute; top:calc(100% + 4px); inset-inline-end:0; z-index:40; display:flex; flex-direction:column; gap:2px; min-width:140px; padding:.3rem; border-radius:10px; background:#131722; border:1px solid var(--border); box-shadow:0 12px 32px rgba(0,0,0,.55); }
     .sf-bell-menu button { text-align:start; padding:.45rem .6rem; border:0; border-radius:7px; background:transparent; color:var(--text); font-family:Heebo,sans-serif; font-size:.82rem; font-weight:700; cursor:pointer; }
     .sf-bell-menu button:hover { background:var(--surface2); }
+    #ntScrollNav { position:fixed; right:14px; bottom:calc(64px + env(safe-area-inset-bottom)); z-index:5100; display:flex; gap:.5rem; direction:ltr; }
+    .nt-sn { width:44px; height:44px; border-radius:50%; border:2.5px solid #ffd21f; background:#161a26; color:#ffd21f; display:flex; align-items:center; justify-content:center; cursor:pointer; padding:0;
+      box-shadow:0 0 0 1px rgba(255,210,31,.25), 0 4px 16px rgba(0,0,0,.55), 0 0 14px rgba(255,210,31,.35); transition:transform .12s, background .15s, color .15s; -webkit-tap-highlight-color:transparent; }
+    .nt-sn:hover { background:#ffd21f; color:#161a26; }
+    .nt-sn:active { transform:scale(.92); }
+    @media (max-width:760px) { .nt-sn { width:40px; height:40px; } #ntScrollNav { right:10px; bottom:calc(58px + env(safe-area-inset-bottom)); } }
     #ntPushToast { position:fixed; left:50%; bottom:72px; transform:translate(-50%,16px); opacity:0; pointer-events:none; z-index:100000; max-width:88vw; padding:.55rem 1rem; border-radius:12px; background:#1b2030; border:1px solid var(--border); color:#fff; font-size:.82rem; font-weight:700; transition:opacity .2s, transform .2s; }
     #ntPushToast.show { opacity:1; transform:translate(-50%,0); }    .sf-body { flex:1; overflow-y:auto; overflow-x:hidden; padding:1rem; }
     /* ---- risk management tab / banner / disclaimer ---- */
@@ -3971,6 +3977,11 @@
   </nav>
   <div class="sf-body" id="sfBody"></div>
   <div class="sf-disc" id="sfDisc"></div>
+  <!-- jump to the top / bottom of the page (shown on the "my trades" tab: manual, paper and shadow) -->
+  <div id="ntScrollNav" style="display:none">
+    <button type="button" class="nt-sn" onclick="NTSignals.scrollBody(-1)" title="לראש הדף" aria-label="לראש הדף"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button type="button" class="nt-sn" onclick="NTSignals.scrollBody(1)" title="לתחתית הדף" aria-label="לתחתית הדף"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12l7 7 7-7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  </div>
 </div>
 
 <!-- AI STOCK ANALYSIS POPUP -->
@@ -4027,7 +4038,7 @@
 <script src="stockpanel.js?v=20261122a"></script>
 <script src="drawing.js?v=20261019b"></script>
 <script src="features.js?v=20261018j"></script>
-<script src="signals.js?v=20261226a"></script>
+<script src="signals.js?v=20261227a"></script>
 <script src="plan-overlay.js?v=20261204a"></script>
 
 <!-- CHART SETTINGS MODAL (opened from the right-click "Settings..." menu item) -->
